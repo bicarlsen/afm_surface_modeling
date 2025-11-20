@@ -1,0 +1,15 @@
+[package]
+name = "bric_afm_surface_modeling"
+version = "0.0.1"
+edition = "2024"
+
+[dependencies]
+nalgebra = "0.34"
+uom = "0.37"
+approx = { version = "0.5", optional = true }
+geo = "0.31"
+rayon = "1.11"
+
+[features]
+default = ["approx"]
+approx = ["dep:approx"]
