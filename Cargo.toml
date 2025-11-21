@@ -9,6 +9,8 @@ uom = "0.37"
 approx = { version = "0.5", optional = true }
 geo = "0.31"
 rayon = "1.11"
+derive_more = { version = "2.0", features = ["from"] }
+truck-polymesh = "0.6"
 
 [features]
 default = ["approx"]

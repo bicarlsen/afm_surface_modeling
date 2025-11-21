@@ -1,6 +1,7 @@
 //! Model surfaces of AFM measurements.
 pub mod frame;
 pub mod geometry;
+pub mod stl;
 
 #[macro_export]
 macro_rules! vector {

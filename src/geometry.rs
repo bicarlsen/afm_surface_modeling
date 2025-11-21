@@ -5,9 +5,9 @@ use rayon::iter::{
 };
 use std::{cmp, fmt, marker::PhantomData};
 
-type Point1<In> = d1::Coordinate<In>;
-type Point2<In> = d2::Coordinate<In>;
-type Point3<In> = d3::Coordinate<In>;
+pub type Point1<In> = d1::Coordinate<In>;
+pub type Point2<In> = d2::Coordinate<In>;
+pub type Point3<In> = d3::Coordinate<In>;
 
 /// Map of x-y coordinates to their z value.
 ///
