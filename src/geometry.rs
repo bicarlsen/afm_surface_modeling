@@ -13,7 +13,7 @@ pub type Point3<In> = d3::Coordinate<In>;
 ///
 /// # Notes
 /// + Points are static. They can not be altered after construction.
-struct PointMap<In> {
+pub(crate) struct PointMap<In> {
     /// x-y points
     domain: Vec<Point2<In>>,
     /// z points
@@ -106,6 +106,10 @@ impl<In> PointMap<In> {
     pub fn iter_domain(&self) -> std::slice::Iter<'_, Point2<In>> {
         self.domain.iter()
     }
+
+    pub fn iter_points<'a>(&'a self) -> PointMapIter<'a, In> {
+        PointMapIter::new(&self.domain, &self.range)
+    }
 }
 
 impl<In> PartialEq for PointMap<In> {
@@ -140,6 +144,36 @@ impl<In> fmt::Debug for PointMap<In> {
             .field("domain", domain)
             .field("range", range)
             .finish()
+    }
+}
+
+pub struct PointMapIter<'a, In> {
+    cursor: usize,
+    domain: &'a Vec<Point2<In>>,
+    range: &'a Vec<Point1<In>>,
+}
+
+impl<'a, In> PointMapIter<'a, In> {
+    fn new(domain: &'a Vec<Point2<In>>, range: &'a Vec<Point1<In>>) -> Self {
+        Self {
+            cursor: 0,
+            domain,
+            range,
+        }
+    }
+}
+
+impl<'a, In> Iterator for PointMapIter<'a, In> {
+    type Item = Point3<In>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.cursor >= self.domain.len() {
+            return None;
+        }
+
+        let xy = self.domain[self.cursor].point;
+        let z = self.range[self.cursor].point.x;
+        self.cursor += 1;
+        Some(Point3::build(xy.x, xy.y, z))
     }
 }
 
@@ -206,6 +240,14 @@ impl<In> Surface<In> {
             faces,
             system: PhantomData,
         })
+    }
+
+    pub(crate) fn points(&self) -> &PointMap<In> {
+        &self.points
+    }
+
+    pub fn faces(&self) -> &Vec<FaceIndex> {
+        &self.faces
     }
 
     pub fn bounding_rect(&self) -> geo::Rect {
@@ -587,9 +629,9 @@ fn point_grid(rect: &geo::Rect, x_divs: usize, y_divs: usize) -> Vec<(f64, f64)>
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 /// Indices of points constituting the face.
 pub struct FaceIndex {
-    p1: usize,
-    p2: usize,
-    p3: usize,
+    pub(crate) p1: usize,
+    pub(crate) p2: usize,
+    pub(crate) p3: usize,
 }
 
 impl FaceIndex {

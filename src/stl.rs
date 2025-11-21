@@ -1,16 +1,35 @@
 //! Load files into surfaces
 
 use crate::geometry;
-use std::{fs, io, path::Path};
+use std::{fs, path::Path};
 
 /// Load an STL file into a [`Surface`](crate::geometry::Surface).
-pub fn load_stl<In>(path: impl AsRef<Path>) -> Result<geometry::Surface<In>, Error> {
-    let mut file = fs::File::open(path)?;
+pub fn load_stl<In>(path: impl AsRef<Path>) -> Result<geometry::Surface<In>, LoadError> {
+    let mut file = fs::File::open(path).map_err(truck_polymesh::errors::Error::FromIO)?;
     let mesh = truck_polymesh::stl::read(&mut file, truck_polymesh::stl::StlType::Automatic)?;
-    mesh_to_surface(mesh)
+    mesh_to_surface(mesh).map_err(LoadError::Surface)
 }
 
-fn mesh_to_surface<In>(mesh: truck_polymesh::PolygonMesh) -> Result<geometry::Surface<In>, Error> {
+pub fn save_stl<In>(
+    surface: &geometry::Surface<In>,
+    path: impl AsRef<Path>,
+) -> Result<(), truck_polymesh::errors::Error> {
+    let mesh = surface_to_mesh(surface);
+    let mut file = fs::File::create(path).map_err(truck_polymesh::errors::Error::FromIO)?;
+    truck_polymesh::stl::write(&mesh, &mut file, truck_polymesh::stl::StlType::Binary)
+}
+
+fn idx_to_vertex(idx: usize) -> truck_polymesh::StandardVertex {
+    truck_polymesh::StandardVertex {
+        pos: idx,
+        uv: None,
+        nor: None,
+    }
+}
+
+fn mesh_to_surface<In>(
+    mesh: truck_polymesh::PolygonMesh,
+) -> Result<geometry::Surface<In>, geometry::error::Surface> {
     let triangles = mesh.tri_faces();
     let positions = mesh.positions();
     let mut points = Vec::with_capacity(triangles.len());
@@ -39,75 +58,128 @@ fn mesh_to_surface<In>(mesh: truck_polymesh::PolygonMesh) -> Result<geometry::Su
     Ok(surface)
 }
 
+fn surface_to_mesh<In>(surface: &geometry::Surface<In>) -> truck_polymesh::PolygonMesh {
+    let mesh_positions = surface
+        .points()
+        .iter_points()
+        .map(|coord| {
+            let pt = coord.point;
+            truck_polymesh::cgmath::Point3::new(pt.x, pt.y, pt.z)
+        })
+        .collect();
+    let attributes = truck_polymesh::StandardAttributes {
+        positions: mesh_positions,
+        uv_coords: vec![],
+        normals: vec![],
+    };
+
+    let faces = surface
+        .faces()
+        .iter()
+        .map(|face| {
+            [
+                idx_to_vertex(face.p1),
+                idx_to_vertex(face.p2),
+                idx_to_vertex(face.p3),
+            ]
+        })
+        .collect();
+    let faces = truck_polymesh::Faces::from_tri_and_quad_faces(faces, Vec::new());
+    truck_polymesh::PolygonMesh::new(attributes, faces)
+}
+
 #[derive(Debug, derive_more::From)]
-pub enum Error {
-    Io(io::Error),
+pub enum LoadError {
     Stl(truck_polymesh::errors::Error),
     Surface(geometry::error::Surface),
 }
 
 #[cfg(test)]
 mod test {
-    use crate::{frame::d3, geometry, stl::mesh_to_surface};
+    use super::idx_to_vertex;
+    use crate::{
+        frame::d3,
+        geometry,
+        stl::{mesh_to_surface, surface_to_mesh},
+    };
+
+    const SURFACE_LG_POINTS: [(f64, f64, f64); 16] = [
+        (0., 0., 0.),
+        (0., 1., 1.),
+        (0., 2., 2.),
+        (0., 3., 3.),
+        (1., 0., 4.),
+        (1., 1., 5.),
+        (1., 2., 6.),
+        (1., 3., 7.),
+        (2., 0., 8.),
+        (2., 1., 9.),
+        (2., 2., 10.),
+        (2., 3., 11.),
+        (3., 0., 12.),
+        (3., 1., 13.),
+        (3., 2., 14.),
+        (3., 3., 15.),
+    ];
+    const SURFACE_LG_FACES: [(usize, usize, usize); 18] = [
+        (0, 1, 4),
+        (1, 4, 5),
+        (1, 5, 6),
+        (1, 2, 6),
+        (2, 3, 6),
+        (3, 6, 7),
+        (6, 7, 11),
+        (6, 10, 11),
+        (6, 9, 10),
+        (5, 6, 9),
+        (4, 5, 9),
+        (4, 8, 9),
+        (8, 9, 12),
+        (9, 12, 13),
+        (9, 13, 14),
+        (9, 10, 14),
+        (10, 11, 14),
+        (11, 14, 15),
+    ];
 
     #[test]
     fn mesh_to_surface_test() {
         struct F0;
 
-        let points = vec![
-            (0., 0., 0.),
-            (0., 1., 1.),
-            (0., 2., 2.),
-            (0., 3., 3.),
-            (1., 0., 4.),
-            (1., 1., 5.),
-            (1., 2., 6.),
-            (1., 3., 7.),
-            (2., 0., 8.),
-            (2., 1., 9.),
-            (2., 2., 10.),
-            (2., 3., 11.),
-            (3., 0., 12.),
-            (3., 1., 13.),
-            (3., 2., 14.),
-            (3., 3., 15.),
-        ];
-        let faces = vec![
-            (0, 1, 4),
-            (1, 4, 5),
-            (1, 5, 6),
-            (1, 2, 6),
-            (2, 3, 6),
-            (3, 6, 7),
-            (6, 7, 11),
-            (6, 10, 11),
-            (6, 9, 10),
-            (5, 6, 9),
-            (4, 5, 9),
-            (4, 8, 9),
-            (8, 9, 12),
-            (9, 12, 13),
-            (9, 13, 14),
-            (9, 10, 14),
-            (10, 11, 14),
-            (11, 14, 15),
-        ];
-
-        let mesh = std_to_mesh(&points, &faces);
+        let mesh = std_to_mesh(&SURFACE_LG_POINTS, &SURFACE_LG_FACES);
         let mesh = mesh_to_surface::<F0>(mesh).unwrap();
-
-        let points = points
-            .into_iter()
-            .map(|(x, y, z)| d3::Coordinate::build(x, y, z))
+        let points = SURFACE_LG_POINTS
+            .iter()
+            .map(|(x, y, z)| d3::Coordinate::build(*x, *y, *z))
             .collect();
-        let surface = geometry::Surface::<F0>::new(points, faces).unwrap();
 
+        let surface = geometry::Surface::<F0>::new(points, Vec::from(SURFACE_LG_FACES)).unwrap();
         assert_eq!(mesh, surface);
     }
 
+    #[test]
+    fn surface_to_mesh_test() {
+        struct F0;
+
+        let points = SURFACE_LG_POINTS
+            .iter()
+            .map(|(x, y, z)| d3::Coordinate::build(*x, *y, *z))
+            .collect();
+        let surface = geometry::Surface::<F0>::new(points, Vec::from(SURFACE_LG_FACES)).unwrap();
+        let surface = surface_to_mesh(&surface);
+
+        let mesh = std_to_mesh(&SURFACE_LG_POINTS, &SURFACE_LG_FACES);
+        assert_eq!(surface.attributes(), mesh.attributes());
+        // must manually check faces in case out of order
+        assert_eq!(surface.faces().len(), mesh.faces().len());
+        for face in surface.tri_faces().iter() {
+            assert!(mesh.tri_faces().contains(face))
+        }
+    }
+
     fn std_to_mesh(
-        positions: &Vec<(f64, f64, f64)>,
-        faces: &Vec<(usize, usize, usize)>,
+        positions: &[(f64, f64, f64)],
+        faces: &[(usize, usize, usize)],
     ) -> truck_polymesh::PolygonMesh {
         let mesh_positions = positions
             .iter()
@@ -125,13 +197,5 @@ mod test {
             .collect();
         let faces = truck_polymesh::Faces::from_tri_and_quad_faces(faces, Vec::new());
         truck_polymesh::PolygonMesh::new(attributes, faces)
-    }
-
-    fn idx_to_vertex(idx: usize) -> truck_polymesh::StandardVertex {
-        truck_polymesh::StandardVertex {
-            pos: idx,
-            uv: None,
-            nor: None,
-        }
     }
 }
