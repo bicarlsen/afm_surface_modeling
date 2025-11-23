@@ -110,6 +110,12 @@ impl<In> PointMap<In> {
     pub fn iter_points<'a>(&'a self) -> PointMapIter<'a, In> {
         PointMapIter::new(&self.domain, &self.range)
     }
+
+    pub fn remove(&mut self, index: usize) -> Point3<In> {
+        let xy = self.domain.remove(index);
+        let z = self.range.remove(index);
+        Point3::build(xy.point.x, xy.point.y, z.point.x)
+    }
 }
 
 impl<In> PartialEq for PointMap<In> {
@@ -250,6 +256,70 @@ impl<In> Surface<In> {
         &self.faces
     }
 
+    pub fn scale(&mut self, scale: f64) {
+        self.points
+            .domain
+            .iter_mut()
+            .for_each(|pt| pt.point *= scale);
+        self.points
+            .range
+            .iter_mut()
+            .for_each(|pt| pt.point *= scale);
+    }
+
+    pub fn remove_duplicates(&mut self, retain: RetainDuplicate) {
+        let mut dups = Vec::new();
+        let mut cursor = 0;
+        let mut marker = 0;
+        while cursor < self.points.len() - 1 {
+            if self.points.domain[marker] == self.points.domain[cursor + 1] {
+                cursor += 1;
+            } else if cursor != marker {
+                dups.push(marker..=cursor);
+                cursor += 1;
+                marker = cursor;
+            } else {
+                cursor += 1;
+                marker = cursor;
+            }
+        }
+        let idx_remove = dups
+            .into_iter()
+            .flat_map(|set| {
+                let rng = set
+                    .clone()
+                    .enumerate()
+                    .map(|(set_idx, idx)| (set_idx, self.points.range[idx]));
+                let set_idx_retain = match retain {
+                    RetainDuplicate::Max => rng
+                        .max_by_key(|(_, rng)| *rng)
+                        .map(|(set_idx, _)| set_idx)
+                        .unwrap(),
+                    RetainDuplicate::Min => rng
+                        .min_by_key(|(_, rng)| *rng)
+                        .map(|(set_idx, _)| set_idx)
+                        .unwrap(),
+                };
+
+                set.enumerate()
+                    .filter(|(set_idx, _)| *set_idx != set_idx_retain)
+                    .map(|(_, idx)| idx)
+                    .collect::<Vec<_>>()
+            })
+            .rev()
+            .collect::<Vec<_>>();
+
+        for idx in idx_remove.iter() {
+            let _ = self.points.remove(*idx);
+        }
+
+        self.faces.retain(|face| {
+            !idx_remove.contains(&face.p1)
+                && !idx_remove.contains(&face.p2)
+                && !idx_remove.contains(&face.p3)
+        });
+    }
+
     pub fn bounding_rect(&self) -> geo::Rect {
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
@@ -273,6 +343,13 @@ impl<In> Surface<In> {
         let max = geo::coord! {x: max_x, y: max_y};
         geo::Rect::new(min, max)
     }
+}
+
+pub enum RetainDuplicate {
+    /// Retain duplicate point with maximum range (z).
+    Max,
+    /// Retain duplicate point with minimum range (z).
+    Min,
 }
 
 impl<In> Surface<In>
@@ -675,7 +752,7 @@ mod test {
     use crate::coordinate;
 
     #[test]
-    fn height_probe() {
+    fn surface_height_probe() {
         struct Ref;
         struct Probe;
 
@@ -870,7 +947,7 @@ mod test {
     }
 
     #[test]
-    fn height() {
+    fn surface_height() {
         struct F0;
 
         // flat
@@ -967,7 +1044,58 @@ mod test {
     }
 
     #[test]
-    fn face_by_coordinate() {
+    fn surface_remove_duplicates() {
+        struct F0;
+
+        let points = vec![
+            coordinate!(0., 0., 0.),
+            coordinate!(0., 1., 0.),
+            coordinate!(0., 2., 0.),
+            coordinate!(1., 0., 0.),
+            coordinate!(1., 1., 0.),
+            coordinate!(1., 2., 0.),
+            coordinate!(2., 0., 0.),
+            coordinate!(2., 1., 0.),
+            coordinate!(2., 2., 0.),
+            // duplicates
+            coordinate!(0., 0., 1.),
+            coordinate!(0., 1., 1.),
+            coordinate!(1., 0., 1.),
+            coordinate!(1., 1., 1.),
+        ];
+        let faces = vec![
+            (0, 1, 3),
+            (1, 3, 4),
+            (3, 6, 7),
+            (3, 4, 7),
+            (5, 7, 8),
+            (4, 5, 7),
+            (1, 2, 5),
+            (1, 4, 5),
+            // duplicates
+            (9, 10, 11),
+            (10, 11, 12),
+            (0, 1, 9),
+            (1, 9, 10),
+        ];
+        let mut surface = Surface::<F0>::new(points, faces).unwrap();
+        surface.remove_duplicates(RetainDuplicate::Min);
+        assert_eq!(surface.points.len(), 9);
+        assert_eq!(surface.faces.len(), 8);
+        assert_eq!(
+            surface
+                .points
+                .range
+                .iter()
+                .max()
+                .map(|pt| pt.point.x)
+                .unwrap(),
+            0.
+        );
+    }
+
+    #[test]
+    fn surface_face_by_coordinate() {
         struct F0;
 
         let points = vec![
