@@ -16,7 +16,7 @@ pub mod vector {
     /// Quickly construct a [`Vector`].
     ///
     /// ```rust
-    /// # use surface_modeling::{vector, frame::d1::Vector};
+    /// # use bric_afm_surface_modeling::{vector, frame::d1::Vector};
     /// struct MyFrame;
     /// let v1: Vector<MyFrame> = vector!{ 1. };
     /// let v2 = vector!{ 1.; in MyFrame };
@@ -133,6 +133,20 @@ pub mod coordinate {
     impl<In> cmp::PartialEq<Self> for Coordinate<In> {
         fn eq(&self, other: &Self) -> bool {
             self.point.eq(&other.point)
+        }
+    }
+
+    impl<In> cmp::Eq for Coordinate<In> {}
+
+    impl<In> cmp::PartialOrd for Coordinate<In> {
+        fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
+            Some(self.point.x.total_cmp(&other.point.x))
+        }
+    }
+
+    impl<In> cmp::Ord for Coordinate<In> {
+        fn cmp(&self, other: &Self) -> cmp::Ordering {
+            self.point.x.total_cmp(&other.point.x)
         }
     }
 

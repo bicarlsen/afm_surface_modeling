@@ -11,7 +11,9 @@ geo = "0.31"
 rayon = "1.11"
 derive_more = { version = "2.0", features = ["from"] }
 truck-polymesh = "0.6"
+clap = { version = "4.5", optional = true, features = ["derive"] }
 
 [features]
 default = ["approx"]
 approx = ["dep:approx"]
+cli = ["dep:clap"]

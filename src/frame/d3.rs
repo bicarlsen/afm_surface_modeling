@@ -21,7 +21,7 @@ pub mod vector {
     /// Quickly construct a [`Vector`].
     ///
     /// ```rust
-    /// # use surface_modeling::{vector, frame::d3::Vector};
+    /// # use bric_afm_surface_modeling::{vector, frame::d3::Vector};
     /// struct MyFrame;
     /// let v1: Vector<MyFrame> = vector!{ 1., 2., 3. };
     /// let v2 = vector!{ 1., 2., 3.; in MyFrame };

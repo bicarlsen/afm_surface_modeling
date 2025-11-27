@@ -153,6 +153,16 @@ impl<In> fmt::Debug for PointMap<In> {
     }
 }
 
+impl<In> fmt::Display for PointMap<In> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[\n")?;
+        for pt in self.iter_points() {
+            write!(f, "\t{pt:?}\n")?;
+        }
+        write!(f, "\n]")
+    }
+}
+
 pub struct PointMapIter<'a, In> {
     cursor: usize,
     domain: &'a Vec<Point2<In>>,
@@ -183,15 +193,12 @@ impl<'a, In> Iterator for PointMapIter<'a, In> {
     }
 }
 
-/// A 2D surface.
-/// The surface represents a function from $R^2$ to $R^1$ with no holes in the domain.
-pub struct Surface<In> {
+pub struct Builder<In> {
     points: PointMap<In>,
     faces: Vec<FaceIndex>,
-    system: PhantomData<In>,
 }
 
-impl<In> Surface<In> {
+impl<In> Builder<In> {
     pub fn new(
         points: Vec<Point3<In>>,
         faces: Vec<impl Into<FaceIndex>>,
@@ -241,19 +248,92 @@ impl<In> Surface<In> {
             .collect::<Vec<_>>();
         faces.sort();
 
-        Ok(Self {
-            points,
-            faces,
+        Ok(Self { points, faces })
+    }
+
+    pub fn build(self) -> Result<Surface<In>, error::Surface> {
+        let mut duplicates = vec![];
+        let mut marker = 0;
+        for cursor in 0..(self.points.len() - 1) {
+            if self.points.domain[cursor] != self.points.domain[cursor + 1] {
+                if cursor != marker {
+                    let group = (marker..cursor).collect::<Vec<_>>();
+                    duplicates.push(group);
+                    marker = cursor + 1;
+                } else {
+                    marker += 1;
+                }
+            }
+        }
+        if !duplicates.is_empty() {
+            return Err(error::Surface::DuplicatePoints { points: duplicates });
+        }
+
+        let face_map = self.face_map();
+        let bounding_rect = self.bounding_rect();
+        let face_rects = self.face_rects();
+        Ok(Surface {
+            points: self.points,
+            faces: self.faces,
+            face_map,
+            bounding_rect,
+            face_rects,
             system: PhantomData,
         })
     }
 
-    pub(crate) fn points(&self) -> &PointMap<In> {
-        &self.points
+    fn face_map(&self) -> Vec<Vec<usize>> {
+        let mut face_map = Vec::with_capacity(self.points.len());
+        (0..self.points.len()).for_each(|_| face_map.push(vec![]));
+        for (idx, face) in self.faces.iter().enumerate() {
+            face_map[face.p1].push(idx);
+            face_map[face.p2].push(idx);
+            face_map[face.p3].push(idx);
+        }
+        face_map
     }
 
-    pub fn faces(&self) -> &Vec<FaceIndex> {
-        &self.faces
+    fn bounding_rect(&self) -> geo::Rect {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for pt in self.points.iter_domain().map(|pt| &pt.point) {
+            if pt.x < min_x {
+                min_x = pt.x;
+            } else if pt.x > max_x {
+                max_x = pt.x
+            }
+
+            if pt.y < min_y {
+                min_y = pt.y;
+            } else if pt.y > max_y {
+                max_y = pt.y;
+            }
+        }
+
+        let min = geo::coord! {x: min_x, y: min_y};
+        let max = geo::coord! {x: max_x, y: max_y};
+        geo::Rect::new(min, max)
+    }
+
+    fn face_rects(&self) -> Vec<geo::Rect> {
+        self.faces
+            .iter()
+            .map(|face| {
+                let p1 = self.points.domain[face.p1];
+                let p2 = self.points.domain[face.p2];
+                let p3 = self.points.domain[face.p3];
+                let min_x = f64::min(f64::min(p1.point.x, p2.point.x), p3.point.x);
+                let min_y = f64::min(f64::min(p1.point.y, p2.point.y), p3.point.y);
+                let max_x = f64::max(f64::max(p1.point.x, p2.point.x), p3.point.x);
+                let max_y = f64::max(f64::max(p1.point.y, p2.point.y), p3.point.y);
+
+                let min = geo::coord! {x: min_x, y: min_y};
+                let max = geo::coord! {x: max_x, y: max_y};
+                geo::Rect::new(min, max)
+            })
+            .collect()
     }
 
     pub fn scale(&mut self, scale: f64) {
@@ -283,6 +363,9 @@ impl<In> Surface<In> {
                 marker = cursor;
             }
         }
+        if cursor != marker {
+            dups.push(marker..=cursor);
+        }
         let idx_remove = dups
             .into_iter()
             .flat_map(|set| {
@@ -306,10 +389,16 @@ impl<In> Surface<In> {
                     .map(|(_, idx)| idx)
                     .collect::<Vec<_>>()
             })
-            .rev()
             .collect::<Vec<_>>();
 
-        for idx in idx_remove.iter() {
+        let idx_map = (0..self.points.len())
+            .map(|idx| match idx_remove.binary_search(&idx) {
+                Ok(_) => None,
+                Err(rem_idx) => Some(idx - rem_idx),
+            })
+            .collect::<Vec<_>>();
+
+        for idx in idx_remove.iter().rev() {
             let _ = self.points.remove(*idx);
         }
 
@@ -318,30 +407,43 @@ impl<In> Surface<In> {
                 && !idx_remove.contains(&face.p2)
                 && !idx_remove.contains(&face.p3)
         });
+
+        for face in self.faces.iter_mut() {
+            face.p1 = idx_map[face.p1].expect("point to be mapped");
+            face.p2 = idx_map[face.p2].expect("point to be mapped");
+            face.p3 = idx_map[face.p3].expect("point to be mapped");
+        }
+    }
+}
+
+/// A 2D surface.
+/// The surface represents a function from $R^2$ to $R^1$ with no holes in the domain.
+pub struct Surface<In> {
+    points: PointMap<In>,
+    faces: Vec<FaceIndex>,
+    /// Map of points to faces that contain it.
+    face_map: Vec<Vec<usize>>,
+    /// Axis-aligned bounding rectangle of entire surface.
+    bounding_rect: geo::Rect,
+    /// Axis-aligned bounding rectangle of each face.
+    face_rects: Vec<geo::Rect>,
+    system: PhantomData<In>,
+}
+
+impl<In> Surface<In> {
+    pub fn builder(
+        points: Vec<Point3<In>>,
+        faces: Vec<impl Into<FaceIndex>>,
+    ) -> Result<Builder<In>, error::Surface> {
+        Builder::new(points, faces)
     }
 
-    pub fn bounding_rect(&self) -> geo::Rect {
-        let mut min_x = f64::INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        for pt in self.points.iter_domain().map(|pt| &pt.point) {
-            if pt.x < min_x {
-                min_x = pt.x;
-            } else if pt.x > max_x {
-                max_x = pt.x
-            }
+    pub(crate) fn points(&self) -> &PointMap<In> {
+        &self.points
+    }
 
-            if pt.y < min_y {
-                min_y = pt.y;
-            } else if pt.y > max_y {
-                max_y = pt.y;
-            }
-        }
-
-        let min = geo::coord! {x: min_x, y: min_y};
-        let max = geo::coord! {x: max_x, y: max_y};
-        geo::Rect::new(min, max)
+    pub fn faces(&self) -> &Vec<FaceIndex> {
+        &self.faces
     }
 }
 
@@ -365,19 +467,36 @@ where
     fn face_by_coordinate(&self, coordinate: d2::Coordinate<In>) -> Option<usize> {
         type Matrix2 = nalgebra::Matrix2<f64>;
 
+        if let Ok(idx) = self
+            .points
+            .domain
+            .binary_search_by(|pt| PointMap::point_sort(pt, &coordinate))
+        {
+            return Some(self.face_map[idx][0]);
+        }
+
         let p0 = coordinate;
         let coordinate_geo = geo::Coord {
             x: p0.point.x,
             y: p0.point.y,
         };
-        self.faces.par_iter().position_any(|face| {
+        if !self.bounding_rect.contains(&coordinate_geo) {
+            return None;
+        }
+        let faces = self
+            .face_rects
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, bounding_rect)| {
+                bounding_rect.contains(&coordinate_geo).then_some(idx)
+            })
+            .collect::<Vec<_>>();
+
+        faces.into_par_iter().find_any(|idx| {
+            let face = &self.faces[*idx];
             let p1 = &self.points.domain[face.p1].point;
             let p2 = &self.points.domain[face.p2].point;
             let p3 = &self.points.domain[face.p3].point;
-
-            if p1 == &p0.point || p2 == &p0.point || p3 == &p0.point {
-                return true;
-            }
 
             let v1 = p1 - p0.point;
             let v2 = p2 - p0.point;
@@ -440,12 +559,13 @@ where
     where
         P: Send + Sync,
     {
+        let s0 = std::time::Instant::now();
         let sample_pts = self
             .points
             .domain
             .iter()
             .enumerate()
-            .map(|(idx, rpt)| (idx, rpt, &probe.points.domain))
+            .map(|(idx, ref_pt)| (idx, ref_pt, &probe.points.domain))
             .collect::<Vec<_>>();
 
         let (idx, points) = sample_pts
@@ -477,6 +597,7 @@ where
                 coordinates: points,
             });
         }
+        let s1 = std::time::Instant::now();
 
         let mut pt_map = vec![None; self.points.len()];
         for (dst, src) in idx.into_iter().enumerate() {
@@ -485,20 +606,53 @@ where
 
         let mut faces = self
             .faces
-            .iter()
+            .par_iter()
             .filter(|face| {
                 pt_map[face.p1].is_some() && pt_map[face.p2].is_some() && pt_map[face.p3].is_some()
             })
             .cloned()
             .collect::<Vec<_>>();
+
         for face in faces.iter_mut() {
             face.p1 = pt_map[face.p1].unwrap();
             face.p2 = pt_map[face.p2].unwrap();
             face.p3 = pt_map[face.p3].unwrap();
         }
 
-        let surface = Surface::new(points, faces).unwrap();
-        Ok(surface)
+        let mut islands = vec![true; points.len()];
+        for face in faces.iter() {
+            islands[face.p1] = false;
+            islands[face.p2] = false;
+            islands[face.p3] = false;
+        }
+        let pt_map = (0..points.len())
+            .scan(0, |cursor, idx| {
+                if islands[idx] {
+                    Some(None)
+                } else {
+                    let dst = Some(*cursor);
+                    *cursor += 1;
+                    Some(dst)
+                }
+            })
+            .collect::<Vec<_>>();
+
+        let points = points
+            .into_iter()
+            .zip(islands)
+            .filter_map(|(pt, island)| (!island).then_some(pt))
+            .collect();
+        for face in faces.iter_mut() {
+            face.p1 = pt_map[face.p1].unwrap();
+            face.p2 = pt_map[face.p2].unwrap();
+            face.p3 = pt_map[face.p3].unwrap();
+        }
+        let s2 = std::time::Instant::now() - s1;
+        let s1 = s1 - s0;
+        dbg!(s1, s2);
+
+        let surface = Builder::new(points, faces).unwrap();
+        Ok(surface.build().unwrap())
     }
 }
 
@@ -547,7 +701,7 @@ impl<In> Surface<In> {
     }
 
     pub fn point_grid(&self, x_divs: usize, y_divs: usize) -> Vec<Point2<In>> {
-        point_grid(&self.bounding_rect(), x_divs, y_divs)
+        point_grid(&self.bounding_rect, x_divs, y_divs)
             .into_iter()
             .map(|(x, y)| Point2::<In>::build(x, y))
             .collect()
@@ -593,6 +747,9 @@ impl<In> fmt::Debug for Surface<In> {
         let Self {
             points,
             faces,
+            face_map: _,
+            bounding_rect: _,
+            face_rects: _,
             system: _,
         } = &self;
 
@@ -743,6 +900,8 @@ pub mod error {
         /// A point is not part of at least one face.
         /// Data are the indices of the invalid points.
         PointIsNotFaceVertex(Vec<usize>),
+        /// Groups of duplicate points.
+        DuplicatePoints { points: Vec<Vec<usize>> },
     }
 }
 
@@ -764,7 +923,10 @@ mod test {
             coordinate!(1., 1., 0.),
         ];
         let ref_faces = vec![(0, 1, 2), (1, 2, 3)];
-        let ref_surface = Surface::<Ref>::new(ref_points, ref_faces).unwrap();
+        let ref_surface = Surface::<Ref>::builder(ref_points, ref_faces)
+            .unwrap()
+            .build()
+            .unwrap();
 
         let probe_points = vec![
             coordinate!(0., 0., 0.),
@@ -773,7 +935,10 @@ mod test {
             coordinate!(1., 1., 0.),
         ];
         let probe_faces = vec![(0, 1, 2), (1, 2, 3)];
-        let probe_surface = Surface::<Probe>::new(probe_points, probe_faces).unwrap();
+        let probe_surface = Surface::<Probe>::builder(probe_points, probe_faces)
+            .unwrap()
+            .build()
+            .unwrap();
 
         let profile = ref_surface.height_probe(&probe_surface);
         assert!(profile.is_err());
@@ -804,7 +969,10 @@ mod test {
             (1, 2, 5),
             (1, 4, 5),
         ];
-        let ref_surface = Surface::<Ref>::new(ref_points, ref_faces).unwrap();
+        let ref_surface = Surface::<Ref>::builder(ref_points, ref_faces)
+            .unwrap()
+            .build()
+            .unwrap();
 
         let probe_points = vec![
             coordinate!(0., 0., 0.),
@@ -813,7 +981,10 @@ mod test {
             coordinate!(1., 1., 0.),
         ];
         let probe_faces = vec![(0, 1, 2), (1, 2, 3)];
-        let probe_surface = Surface::<Probe>::new(probe_points, probe_faces).unwrap();
+        let probe_surface = Surface::<Probe>::builder(probe_points, probe_faces)
+            .unwrap()
+            .build()
+            .unwrap();
 
         let profile = ref_surface.height_probe(&probe_surface).unwrap();
         let points = vec![
@@ -823,7 +994,7 @@ mod test {
             coordinate!(1., 1., 1.),
         ];
         let faces = vec![(0, 1, 2), (1, 2, 3)];
-        let surface = Surface::new(points, faces).unwrap();
+        let surface = Surface::builder(points, faces).unwrap().build().unwrap();
         assert_eq!(profile, surface);
 
         // flat surface / peak probe
@@ -848,7 +1019,10 @@ mod test {
             (1, 2, 5),
             (1, 4, 5),
         ];
-        let ref_surface = Surface::<Ref>::new(ref_points, ref_faces).unwrap();
+        let ref_surface = Surface::<Ref>::builder(ref_points, ref_faces)
+            .unwrap()
+            .build()
+            .unwrap();
 
         let probe_points = vec![
             coordinate!(0., 0., 0.),
@@ -857,7 +1031,10 @@ mod test {
             coordinate!(1., 1., 0.),
         ];
         let probe_faces = vec![(0, 1, 2), (1, 2, 3)];
-        let probe_surface = Surface::<Probe>::new(probe_points, probe_faces).unwrap();
+        let probe_surface = Surface::<Probe>::builder(probe_points, probe_faces)
+            .unwrap()
+            .build()
+            .unwrap();
 
         let profile = ref_surface.height_probe(&probe_surface).unwrap();
         let points = vec![
@@ -867,7 +1044,7 @@ mod test {
             coordinate!(1., 1., 0.),
         ];
         let faces = vec![(0, 1, 2), (1, 2, 3)];
-        let surface = Surface::new(points, faces).unwrap();
+        let surface = Surface::builder(points, faces).unwrap().build().unwrap();
         assert_eq!(profile, surface);
 
         // peak surface / valley probe
@@ -909,7 +1086,10 @@ mod test {
             (8, 11, 15),
             (11, 12, 15),
         ];
-        let ref_surface = Surface::<Ref>::new(ref_points, ref_faces).unwrap();
+        let ref_surface = Surface::<Ref>::builder(ref_points, ref_faces)
+            .unwrap()
+            .build()
+            .unwrap();
 
         let probe_points = vec![
             coordinate!(0., 0., 0.),
@@ -932,7 +1112,10 @@ mod test {
             (1, 2, 5),
             (1, 4, 5),
         ];
-        let probe_surface = Surface::<Probe>::new(probe_points, probe_faces).unwrap();
+        let probe_surface = Surface::<Probe>::builder(probe_points, probe_faces)
+            .unwrap()
+            .build()
+            .unwrap();
 
         let profile = ref_surface.height_probe(&probe_surface).unwrap();
         let points = vec![
@@ -942,7 +1125,7 @@ mod test {
             coordinate!(1., 1., 1.),
         ];
         let faces = vec![(0, 1, 2), (1, 2, 3)];
-        let surface = Surface::new(points, faces).unwrap();
+        let surface = Surface::builder(points, faces).unwrap().build().unwrap();
         assert_eq!(profile, surface);
     }
 
@@ -958,7 +1141,7 @@ mod test {
             coordinate!(1., 1., 0.),
         ];
         let faces = vec![(0, 1, 2), (1, 2, 3)];
-        let surface = Surface::new(points, faces).unwrap();
+        let surface = Surface::builder(points, faces).unwrap().build().unwrap();
 
         let height = surface.height(coordinate!(0., 0.; in F0)).unwrap();
         assert_eq!(height, 0.);
@@ -987,7 +1170,7 @@ mod test {
             coordinate!(1., 1., 2.),
         ];
         let faces = vec![(0, 1, 2), (1, 2, 3)];
-        let surface = Surface::new(points, faces).unwrap();
+        let surface = Surface::builder(points, faces).unwrap().build().unwrap();
 
         let height = surface.height(coordinate!(0., 0.; in F0)).unwrap();
         assert_eq!(height, 0.);
@@ -1025,7 +1208,10 @@ mod test {
             (1, 2, 5),
             (1, 4, 5),
         ];
-        let surface = Surface::<F0>::new(points, faces).unwrap();
+        let surface = Surface::<F0>::builder(points, faces)
+            .unwrap()
+            .build()
+            .unwrap();
 
         let height = surface.height(coordinate!(0., 0.; in F0)).unwrap();
         assert_eq!(height, 0.);
@@ -1078,7 +1264,7 @@ mod test {
             (0, 1, 9),
             (1, 9, 10),
         ];
-        let mut surface = Surface::<F0>::new(points, faces).unwrap();
+        let mut surface = Surface::<F0>::builder(points, faces).unwrap();
         surface.remove_duplicates(RetainDuplicate::Min);
         assert_eq!(surface.points.len(), 9);
         assert_eq!(surface.faces.len(), 8);
@@ -1092,6 +1278,10 @@ mod test {
                 .unwrap(),
             0.
         );
+
+        surface.remove_duplicates(RetainDuplicate::Min);
+        assert_eq!(surface.points.len(), 9);
+        assert_eq!(surface.faces.len(), 8);
     }
 
     #[test]
@@ -1105,7 +1295,10 @@ mod test {
             coordinate!(1., 1., 0.),
         ];
         let faces = vec![(0, 1, 2), (1, 2, 3)];
-        let surface = Surface::<F0>::new(points, faces).unwrap();
+        let surface = Surface::<F0>::builder(points, faces)
+            .unwrap()
+            .build()
+            .unwrap();
 
         let face = surface.face_by_coordinate(coordinate!(0., 0.)).unwrap();
         assert_eq!(face, 0);
@@ -1140,44 +1333,42 @@ mod test {
         ];
         let faces = vec![
             (0, 1, 3),
-            (1, 3, 4),
-            (3, 6, 7),
-            (3, 4, 7),
-            (5, 7, 8),
-            (4, 5, 7),
             (1, 2, 5),
+            (1, 3, 4),
             (1, 4, 5),
+            (3, 4, 7),
+            (3, 6, 7),
+            (4, 5, 7),
+            (5, 7, 8),
         ];
-        let surface = Surface::<F0>::new(points, faces).unwrap();
+        let surface = Surface::<F0>::builder(points, faces)
+            .unwrap()
+            .build()
+            .unwrap();
 
-        let face = surface
-            .face_by_coordinate(coordinate!(0., 0.; in F0))
-            .unwrap();
+        let face = surface.face_by_coordinate(coordinate!(0., 0.)).unwrap();
         assert_eq!(face, 0);
-        let face = surface
-            .face_by_coordinate(coordinate!(0.5, 0.5; in F0))
-            .unwrap();
-        assert!(face == 0 || face == 1, "{face}");
-        let face = surface
-            .face_by_coordinate(coordinate!(0.75, 0.75; in F0))
-            .unwrap();
-        assert_eq!(face, 1);
-        let face = surface
-            .face_by_coordinate(coordinate!(1., 1.; in F0))
-            .unwrap();
-        assert!(face == 1 || face == 3 || face == 5 || face == 7, "{face}");
-        let face = surface
-            .face_by_coordinate(coordinate!(1.75, 1.75; in F0))
-            .unwrap();
-        assert_eq!(face, 4);
-        let face = surface
-            .face_by_coordinate(coordinate!(1.5, 1.5; in F0))
-            .unwrap();
-        assert!(face == 4 || face == 5, "{face}");
-        let face = surface
-            .face_by_coordinate(coordinate!(2., 2.; in F0))
-            .unwrap();
-        assert_eq!(face, 4);
+        let face = surface.face_by_coordinate(coordinate!(0.5, 0.5)).unwrap();
+        assert!(
+            face == 0 || face == 2,
+            "expected face in [0, 2] found {face}"
+        );
+        let face = surface.face_by_coordinate(coordinate!(0.75, 0.75)).unwrap();
+        assert_eq!(face, 2);
+        let face = surface.face_by_coordinate(coordinate!(1., 1.)).unwrap();
+        assert!(
+            face == 2 || face == 3 || face == 4 || face == 6,
+            "expected  face in [2, 3, 4, 6] found {face}"
+        );
+        let face = surface.face_by_coordinate(coordinate!(1.75, 1.75)).unwrap();
+        assert_eq!(face, 7);
+        let face = surface.face_by_coordinate(coordinate!(1.5, 1.5)).unwrap();
+        assert!(
+            face == 6 || face == 7,
+            "expected face in [6, 7] found {face}"
+        );
+        let face = surface.face_by_coordinate(coordinate!(2., 2.)).unwrap();
+        assert_eq!(face, 7);
     }
 
     #[test]
@@ -1191,23 +1382,22 @@ mod test {
             coordinate!(1., 1., 0.),
         ];
         let faces = vec![(0, 1, 2), (1, 2, 3)];
-        let surface = Surface::<F0>::new(points, faces).unwrap();
+        let surface = Surface::<F0>::builder(points, faces)
+            .unwrap()
+            .build()
+            .unwrap();
         let face = surface
-            .face_by_coordinate(coordinate!(0.25, 0.25; in F0))
+            .face_by_coordinate(coordinate!(0.25, 0.25))
             .expect("point to be in a face");
         assert_eq!(face, 0);
         let face = surface
-            .face_by_coordinate(coordinate!(0.75, 0.75; in F0))
+            .face_by_coordinate(coordinate!(0.75, 0.75))
             .expect("point to be in a face");
         assert_eq!(face, 1);
-        assert!(
-            surface
-                .face_by_coordinate(coordinate!(-1., -1.; in F0))
-                .is_none()
-        );
+        assert!(surface.face_by_coordinate(coordinate!(-1., -1.)).is_none());
 
         assert_eq!(
-            surface.bounding_rect(),
+            surface.bounding_rect,
             geo::Rect::new(geo::coord! {x: 0., y: 0.}, geo::coord! {x: 1., y: 1.})
         );
 
@@ -1217,8 +1407,11 @@ mod test {
             coordinate!(0., 1., 0.),
             coordinate!(0., 0., 0.),
         ];
-        let faces = vec![(2, 1, 0), (3, 2, 1)];
-        let surface2 = Surface::<F0>::new(points, faces).unwrap();
+        let faces = vec![(0, 1, 2), (1, 2, 3)];
+        let surface2 = Surface::<F0>::builder(points, faces)
+            .unwrap()
+            .build()
+            .unwrap();
         assert_eq!(surface, surface2);
 
         let ref_points = vec![
@@ -1259,7 +1452,10 @@ mod test {
             (10, 11, 14),
             (11, 14, 15),
         ];
-        let ref_surface = Surface::<F0>::new(ref_points, ref_faces).unwrap();
+        let ref_surface = Surface::<F0>::builder(ref_points, ref_faces)
+            .unwrap()
+            .build()
+            .unwrap();
 
         let points = vec![
             coordinate!(0., 0., 0.),
@@ -1299,7 +1495,10 @@ mod test {
             (8, 11, 15),
             (11, 12, 15),
         ];
-        let surface = Surface::<F0>::new(points, faces).unwrap();
+        let surface = Surface::<F0>::builder(points, faces)
+            .unwrap()
+            .build()
+            .unwrap();
         assert_eq!(surface, ref_surface);
     }
 
