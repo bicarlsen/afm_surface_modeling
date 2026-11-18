@@ -19,4 +19,11 @@ pub struct Cli {
     /// e.g. `-s 0.5` will scale the probe surface in half.
     #[arg(short = 's', long = "scale", value_name = "scale")]
     pub scale: Option<f64>,
+
+    /// Square grid defining where the probe should measure.
+    /// The value indicates the number of divisions both the
+    /// x and y axes of the reference surface will be divided upon.
+    /// A probe measurement is taken at each grid line intersection.
+    #[arg(short = 'g', long = "grid", value_name = "grid")]
+    pub grid: Option<usize>,
 }

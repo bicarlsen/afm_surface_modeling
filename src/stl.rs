@@ -1,7 +1,7 @@
 //! Load files into surfaces
 
 use crate::geometry;
-use std::{fs, path::Path};
+use std::{cmp, collections::BTreeMap, fs, path::Path};
 
 /// Load an STL file into a [`Surface`](crate::geometry::Surface).
 pub fn load_stl<In>(path: impl AsRef<Path>) -> Result<geometry::Builder<In>, LoadError> {
@@ -30,21 +30,63 @@ fn idx_to_vertex(idx: usize) -> truck_polymesh::StandardVertex {
 fn mesh_to_surface<In>(
     mesh: truck_polymesh::PolygonMesh,
 ) -> Result<geometry::Builder<In>, geometry::error::Surface> {
+    #[derive(derive_more::Deref)]
+    struct Point3Ordered<'a>(&'a truck_polymesh::Point3);
+    impl<'a> PartialEq for Point3Ordered<'a> {
+        fn eq(&self, other: &Self) -> bool {
+            if !matches!(self.0.x.total_cmp(&other.0.x), cmp::Ordering::Equal) {
+                return false;
+            }
+            if !matches!(self.0.y.total_cmp(&other.0.y), cmp::Ordering::Equal) {
+                return false;
+            }
+            return matches!(self.0.x.total_cmp(&other.0.z), cmp::Ordering::Equal);
+        }
+    }
+    impl<'a> Eq for Point3Ordered<'a> {}
+    impl<'a> PartialOrd for Point3Ordered<'a> {
+        fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
+            match self.0.x.partial_cmp(&other.0.x) {
+                Some(cmp::Ordering::Equal) => {}
+                res => return res,
+            }
+            match self.0.y.partial_cmp(&other.0.y) {
+                Some(cmp::Ordering::Equal) => {}
+                res => return res,
+            }
+            return self.0.z.partial_cmp(&other.0.z);
+        }
+    }
+    impl<'a> Ord for Point3Ordered<'a> {
+        fn cmp(&self, other: &Self) -> cmp::Ordering {
+            match self.partial_cmp(other) {
+                Some(res) => res,
+                None => panic!("could not compare points"),
+            }
+        }
+    }
+
     let triangles = mesh.tri_faces();
     let positions = mesh.positions();
     let mut points = Vec::with_capacity(triangles.len());
     let mut faces = Vec::with_capacity(triangles.len());
+    let mut points_idx = BTreeMap::new();
     for triangle in triangles {
         let mut face = [0; 3];
         for (pos_idx, point) in triangle.iter().enumerate() {
             let pos = &positions[point.pos];
-            let idx = points.iter().position(|pt| *pt == pos);
-            if let Some(idx) = idx {
-                face[pos_idx] = idx;
-            } else {
-                face[pos_idx] = points.len();
-                points.push(pos);
-            }
+            let pos_key = Point3Ordered(pos);
+            let idx = match points_idx.get(&pos_key) {
+                Some(idx) => *idx,
+                None => {
+                    let idx = points.len();
+                    points.push(pos);
+                    points_idx.insert(pos_key, idx);
+                    idx
+                }
+            };
+
+            face[pos_idx] = idx;
         }
         faces.push((face[0], face[1], face[2]));
     }

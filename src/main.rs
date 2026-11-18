@@ -24,7 +24,10 @@ mod main {
 
         let reference = reference.build().unwrap();
         let probe = probe.build().unwrap();
-        let trace = reference.height_probe(&probe).unwrap();
+        let trace = match args.grid {
+            None => reference.height_probe(&probe).unwrap(),
+            Some(grid) => reference.height_probe_on_grid(&probe, grid, grid).unwrap(),
+        };
         stl::save_stl(&trace, args.out).unwrap();
     }
 }
