@@ -551,7 +551,7 @@ where
     /// at more than two points, a surface can not be constructed.
     ///
     /// # Returns
-    /// `Err` if the probe does not sufficiently
+    /// `Err` if the probe does not sufficiently intersect with the surface.
     pub fn height_probe<P>(
         &self,
         probe: &Surface<P>,
