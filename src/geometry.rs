@@ -1,8 +1,8 @@
 use crate::frame::{d1, d2, d3};
 use geo::Contains;
-use rayon::iter::{
-    IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, ParallelIterator,
-};
+// use rayon::iter::{
+//     IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, ParallelIterator,
+// };
 use std::{cmp, fmt, marker::PhantomData};
 
 pub type Point1<In> = d1::Coordinate<In>;
@@ -492,7 +492,9 @@ where
             })
             .collect::<Vec<_>>();
 
-        faces.into_par_iter().find_any(|idx| {
+        // HERE
+        // faces.into_par_iter().find_any(|idx|{
+        faces.into_iter().find(|idx| {
             let face = &self.faces[*idx];
             let p1 = &self.points.domain[face.p1].point;
             let p2 = &self.points.domain[face.p2].point;
@@ -528,7 +530,7 @@ where
     /// Calculate the height of a point on the surface.
     ///
     /// # Returns
-    /// `None` if the point is no within the bounds of the surface.
+    /// `None` if the point is not within the bounds of the surface.
     pub fn height(&self, coordinate: d2::Coordinate<In>) -> Option<f64> {
         let face = self.face_by_coordinate(coordinate)?;
         let (p1, p2, p3) = self.coordinates_of_face(face);
@@ -568,13 +570,16 @@ where
             .map(|(idx, ref_pt)| (idx, ref_pt, &probe.points.domain))
             .collect::<Vec<_>>();
 
-        let (idx, points) = sample_pts
-            .into_par_iter()
+        let (idx, points) = sample_pts.
+        // into_par_iter();
+        into_iter()
             .filter_map(|(idx, ref_pt, probe_pts)| {
                 let probe_origin = d2::Vector::<In>::build(ref_pt.point.x, ref_pt.point.y);
                 let ref_to_probe = unsafe { d2::Translation::new(probe_origin) };
+
                 let height = probe_pts
-                    .par_iter()
+                // .par_iter()
+                .iter()
                     .map(|probe_pt| {
                         let ref_pt = ref_to_probe * *probe_pt;
                         let ref_h = self.height(ref_pt)?;
@@ -606,7 +611,8 @@ where
 
         let mut faces = self
             .faces
-            .par_iter()
+            // .par_iter()
+            .iter()
             .filter(|face| {
                 pt_map[face.p1].is_some() && pt_map[face.p2].is_some() && pt_map[face.p3].is_some()
             })
