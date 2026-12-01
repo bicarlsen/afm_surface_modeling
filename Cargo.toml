@@ -12,6 +12,7 @@ rayon = "1.12"
 derive_more = { version = "2.1", features = ["from", "deref"] }
 truck-polymesh = "0.6"
 clap = { version = "4.6", optional = true, features = ["derive"] }
+i_overlay = "9.2.1"
 
 [features]
 default = ["approx"]

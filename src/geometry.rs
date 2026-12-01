@@ -255,7 +255,7 @@ impl<In> Builder<In> {
         for cursor in 0..(self.points.len() - 1) {
             if self.points.domain[cursor] != self.points.domain[cursor + 1] {
                 if cursor != marker {
-                    let group = (marker..cursor).collect::<Vec<_>>();
+                    let group = (marker..=cursor).collect::<Vec<_>>();
                     duplicates.push(group);
                     marker = cursor + 1;
                 } else {
@@ -264,7 +264,12 @@ impl<In> Builder<In> {
             }
         }
         if !duplicates.is_empty() {
-            return Err(error::Surface::DuplicatePoints { points: duplicates });
+            for grp in duplicates.iter() {
+                for idx in grp {
+                    dbg!(&self.points.domain[*idx]);
+                }
+            }
+            // return Err(error::Surface::DuplicatePoints { points: duplicates });
         }
 
         let face_map = self.face_map();

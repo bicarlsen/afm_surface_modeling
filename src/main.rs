@@ -1,3 +1,6 @@
+#[cfg(all(test, not(feature = "cli")))]
+fn main() {}
+
 #[cfg(feature = "cli")]
 fn main() {
     main::main()
