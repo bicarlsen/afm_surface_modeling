@@ -1,5 +1,7 @@
 //! Load files into surfaces
 
+use truck_polymesh::InnerSpace;
+
 use crate::{frame, geometry};
 use std::{cmp, collections::BTreeMap, fs, path::Path};
 
@@ -26,78 +28,6 @@ fn idx_to_vertex(idx: usize) -> truck_polymesh::StandardVertex {
         nor: None,
     }
 }
-
-// fn mesh_to_surface<In>(
-//     mesh: truck_polymesh::PolygonMesh,
-// ) -> Result<geometry::Builder<In>, geometry::error::Surface> {
-//     #[derive(derive_more::Deref)]
-//     struct Point3Ordered<'a>(&'a truck_polymesh::Point3);
-//     impl<'a> PartialEq for Point3Ordered<'a> {
-//         fn eq(&self, other: &Self) -> bool {
-//             if !matches!(self.0.x.total_cmp(&other.0.x), cmp::Ordering::Equal) {
-//                 return false;
-//             }
-//             if !matches!(self.0.y.total_cmp(&other.0.y), cmp::Ordering::Equal) {
-//                 return false;
-//             }
-//             return matches!(self.0.x.total_cmp(&other.0.z), cmp::Ordering::Equal);
-//         }
-//     }
-//     impl<'a> Eq for Point3Ordered<'a> {}
-//     impl<'a> PartialOrd for Point3Ordered<'a> {
-//         fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
-//             match self.0.x.partial_cmp(&other.0.x) {
-//                 Some(cmp::Ordering::Equal) => {}
-//                 res => return res,
-//             }
-//             match self.0.y.partial_cmp(&other.0.y) {
-//                 Some(cmp::Ordering::Equal) => {}
-//                 res => return res,
-//             }
-//             return self.0.z.partial_cmp(&other.0.z);
-//         }
-//     }
-//     impl<'a> Ord for Point3Ordered<'a> {
-//         fn cmp(&self, other: &Self) -> cmp::Ordering {
-//             match self.partial_cmp(other) {
-//                 Some(res) => res,
-//                 None => panic!("could not compare points"),
-//             }
-//         }
-//     }
-
-//     let triangles = mesh.tri_faces();
-//     let positions = mesh.positions();
-//     let mut points = Vec::with_capacity(triangles.len());
-//     let mut faces = Vec::with_capacity(triangles.len());
-//     let mut points_idx = BTreeMap::new();
-//     for triangle in triangles {
-//         let mut face = [0; 3];
-//         for (pos_idx, point) in triangle.iter().enumerate() {
-//             let pos = &positions[point.pos];
-//             let pos_key = Point3Ordered(pos);
-//             let idx = match points_idx.get(&pos_key) {
-//                 Some(idx) => *idx,
-//                 None => {
-//                     let idx = points.len();
-//                     points.push(pos);
-//                     points_idx.insert(pos_key, idx);
-//                     idx
-//                 }
-//             };
-
-//             face[pos_idx] = idx;
-//         }
-//         faces.push((face[0], face[1], face[2]));
-//     }
-
-//     let points = points
-//         .into_iter()
-//         .map(|pt| geometry::Point3::build(pt.x, pt.y, pt.z))
-//         .collect();
-
-//     geometry::Surface::builder(points, faces)
-// }
 
 /// Convert a mesh to a surface. The first point encountered is retained.
 fn mesh_to_surface<In>(
@@ -205,13 +135,13 @@ fn mesh_to_surface<In>(
             while idx_x_min < xmax_val.len() - 1 && bounding_box.xmin == xmax_val[idx_x_min + 1] {
                 idx_x_min += 1;
             }
-            while idx_x_max > 0 && bounding_box.xmin == xmax_val[idx_x_max - 1] {
+            while idx_x_max > 0 && bounding_box.xmax == xmin_val[idx_x_max - 1] {
                 idx_x_max -= 1;
             }
             while idx_y_min < ymax_val.len() - 1 && bounding_box.ymin == ymax_val[idx_y_min + 1] {
                 idx_y_min += 1;
             }
-            while idx_y_max > 0 && bounding_box.ymin == ymax_val[idx_y_max - 1] {
+            while idx_y_max > 0 && bounding_box.ymax == ymin_val[idx_y_max - 1] {
                 idx_y_max -= 1;
             }
             while idx_z_min < zmax_val.len() - 1 && bounding_box.zmin == zmax_val[idx_z_min + 1] {
@@ -241,23 +171,6 @@ fn mesh_to_surface<In>(
                 .filter_map(|(idx, above)| above.then_some(idx))
                 .collect::<Vec<_>>();
 
-            if above.is_empty() {
-                return true;
-            }
-
-            let above_z_min = above
-                .iter()
-                .flat_map(|idx| triangles[*idx])
-                .map(|pt| positions[pt.pos])
-                .fold(
-                    f64::INFINITY,
-                    |min, pos| if pos.z < min { pos.z } else { min },
-                );
-
-            if above_z_min >= bounding_box.zmax {
-                return false;
-            }
-
             let target = triangle
                 .iter()
                 .map(|pt| positions[pt.pos])
@@ -266,28 +179,65 @@ fn mesh_to_surface<In>(
 
             let cover = above
                 .iter()
-                .map(|idx| triangles[*idx])
-                .map(|triangle| {
-                    triangle
+                .filter_map(|idx| {
+                    let ctri = &triangles[*idx];
+                    let cover_triangle = ctri
                         .iter()
                         .map(|pt| positions[pt.pos])
                         .map(|pos| [pos.x, pos.y])
-                        .collect::<Vec<[f64; 2]>>()
+                        .collect::<Vec<[f64; 2]>>();
+                    let common = target.overlay_as::<i64>(
+                        &cover_triangle,
+                        OverlayRule::Intersect,
+                        FillRule::EvenOdd,
+                    );
+                    if common.is_empty() {
+                        return None;
+                    }
+
+                    let contour = &common[0][0];
+                    let (x, y) = contour
+                        .iter()
+                        .fold((0.0, 0.0), |(x, y), point| (x + point[0], y + point[1]));
+                    let point = truck_polymesh::Point2::new(
+                        x / contour.len() as f64,
+                        y / contour.len() as f64,
+                    );
+                    let z_tri = height(point, triangle, positions);
+                    let z_cover = height(point, ctri, positions);
+                    (z_cover > z_tri).then_some(cover_triangle)
                 })
                 .collect::<Vec<_>>();
 
-            let mut uncovered =
-                target.overlay(&cover[0], OverlayRule::Difference, FillRule::Positive);
-            for triangle in cover.iter().skip(1) {
-                uncovered =
-                    uncovered.overlay(&triangle, OverlayRule::Difference, FillRule::EvenOdd);
+            if cover.is_empty() {
+                return true;
             }
 
-            !uncovered.is_empty()
+            let mut uncovered =
+                target.overlay_as::<i64>(&cover[0], OverlayRule::Difference, FillRule::EvenOdd);
+            for triangle in cover.iter().skip(1) {
+                uncovered = uncovered.overlay_as::<i64>(
+                    &triangle,
+                    OverlayRule::Difference,
+                    FillRule::EvenOdd,
+                );
+            }
+
+            let coordinate_scale = target
+                .iter()
+                .flat_map(|point| point.iter())
+                .map(|coordinate| coordinate.abs())
+                .fold(1.0, f64::max);
+            let perimeter = target
+                .iter()
+                .zip(target.iter().cycle().skip(1))
+                .map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]))
+                .sum::<f64>();
+            let area_tolerance = f64::EPSILON * coordinate_scale * perimeter * 4.0;
+            shapes_have_area(&uncovered, area_tolerance)
         })
         .map(|(idx, _)| idx)
         .collect::<Vec<_>>();
-    dbg!(surface_triangles.len());
 
     let mut points = Vec::with_capacity(surface_triangles.len() + 2);
     let mut faces = Vec::with_capacity(surface_triangles.len());
@@ -318,6 +268,43 @@ fn mesh_to_surface<In>(
         .collect();
 
     geometry::Surface::builder(points, faces)
+}
+
+fn shapes_have_area(shapes: &[Vec<Vec<[f64; 2]>>], min_area: f64) -> bool {
+    shapes.iter().any(|shape| shape_area(shape) > min_area)
+}
+
+fn shape_area(shape: &[Vec<[f64; 2]>]) -> f64 {
+    shape
+        .iter()
+        .map(|contour| {
+            contour
+                .iter()
+                .zip(contour.iter().cycle().skip(1))
+                .take(contour.len())
+                .map(|(a, b)| a[0] * b[1] - b[0] * a[1])
+                .sum::<f64>()
+                * 0.5
+        })
+        .sum()
+}
+
+/// Find the z coordinate of an xy point on the plane defined by face.
+pub fn height(
+    point: truck_polymesh::Point2,
+    face: &[truck_polymesh::StandardVertex; 3],
+    positions: &Vec<truck_polymesh::Point3>,
+) -> f64 {
+    let p1 = positions[face[0].pos];
+    let p2 = positions[face[1].pos];
+    let p3 = positions[face[2].pos];
+    let v0 = truck_polymesh::Vector3::new(p1.x, p1.y, p1.z);
+    let v1 = p1 - p2;
+    let v2 = p1 - p3;
+    let n = v1.cross(v2);
+    let d = -n.dot(v0);
+
+    -(n.x * point.x + n.y * point.y + d) / n.z
 }
 
 struct BoundingBox {
@@ -468,6 +455,38 @@ mod test {
             .build()
             .unwrap();
         assert_eq!(mesh, surface);
+    }
+
+    #[test]
+    fn mesh_to_surface_hides_face_when_cover_meets_at_a_vertex() {
+        struct F0;
+
+        let points = [
+            (0., 0., 0.),
+            (2., 0., 0.),
+            (0., 2., 0.),
+            (2., 0., 2.),
+            (0., 2., 2.),
+        ];
+        let faces = [(0, 1, 2), (0, 3, 4)];
+        let mesh = std_to_mesh(&points, &faces);
+
+        let surface = mesh_to_surface::<F0>(mesh).unwrap().build().unwrap();
+
+        assert_eq!(surface.faces().len(), 1);
+    }
+
+    #[test]
+    fn mesh_to_surface_keeps_only_hemisphere_cap() {
+        struct F0;
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("data")
+            .join("probe-hemisphere.stl");
+        let surface = load_stl::<F0>(path).unwrap().build().unwrap();
+
+        assert_eq!(surface.faces().len(), 36);
     }
 
     #[test]

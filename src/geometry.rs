@@ -587,7 +587,7 @@ where
         {
             idx_x_min += 1;
         }
-        while idx_x_max > 0 && self.coord_x_max[idx_x_max + 1] == p0.point.x {
+        while idx_x_max > 0 && self.coord_x_max[idx_x_max - 1] == p0.point.x {
             idx_x_max -= 1;
         }
         while idx_y_min < self.coord_y_min.len() - 1
@@ -595,7 +595,7 @@ where
         {
             idx_y_min += 1;
         }
-        while idx_y_max > 0 && self.coord_y_max[idx_y_max + 1] == p0.point.y {
+        while idx_y_max > 0 && self.coord_y_max[idx_y_max - 1] == p0.point.y {
             idx_y_max -= 1;
         }
 

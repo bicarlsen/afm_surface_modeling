@@ -1,8 +1,28 @@
 use std::path::PathBuf;
 
+#[derive(clap::Subcommand)]
+pub enum Command {
+    ToSurface(ToSurface),
+    Probe(Probe),
+}
+
 #[derive(clap::Parser)]
 #[command(version, about, long_about = None)]
 pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(clap::Args)]
+pub struct ToSurface {
+    pub glob: String,
+
+    #[arg(short = 'o', long = "out", value_name = "PREFIX")]
+    pub prefix: String,
+}
+
+#[derive(clap::Args)]
+pub struct Probe {
     /// Reference surface.
     #[arg(short = 'r', long = "reference", value_name = "FILE1")]
     pub reference: PathBuf,
