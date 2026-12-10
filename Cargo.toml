@@ -13,7 +13,7 @@ derive_more = { version = "2.1", features = ["from", "deref"] }
 truck-polymesh = "0.6"
 clap = { version = "4.6", optional = true, features = ["derive"] }
 i_overlay = "9.3.0"
-glob = "0.3.4"
+glob = { version = "0.3.4", optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
 bincode = { version = "2.0.1", features = [ # 2.0.1 is the last stable release, 3.0.0 is a yank
     "serde",
@@ -22,7 +22,12 @@ bincode = { version = "2.0.1", features = [ # 2.0.1 is the last stable release, 
 [features]
 default = ["approx"]
 approx = ["dep:approx"]
-cli = ["dep:clap"]
+cli = ["dep:clap", "dep:glob"]
+
+[[bin]]
+name = "bric_afm_surface_modeling"
+path = "src/main.rs"
+required-features = ["cli"]
 
 [profile.release]
 debug = 1 # for profiling

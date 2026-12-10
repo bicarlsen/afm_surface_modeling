@@ -8,13 +8,16 @@ use std::{
     cmp,
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Read,
     path::Path,
 };
 
 /// Load an STL file into a [`Surface`](crate::geometry::Surface).
-pub fn load_stl<In>(path: impl AsRef<Path>) -> Result<geometry::Builder<In>, LoadError> {
-    let mut file = fs::File::open(path).map_err(truck_polymesh::errors::Error::FromIO)?;
-    let mesh = truck_polymesh::stl::read(&mut file, truck_polymesh::stl::StlType::Automatic)?;
+pub fn load_stl<R, In>(file: R) -> Result<geometry::Builder<In>, LoadError>
+where
+    R: Read,
+{
+    let mesh = truck_polymesh::stl::read(file, truck_polymesh::stl::StlType::Automatic)?;
     mesh_to_surface(mesh).map_err(LoadError::Surface)
 }
 
@@ -397,6 +400,8 @@ pub enum LoadError {
 
 #[cfg(test)]
 mod test {
+    use std::fs;
+
     use super::idx_to_vertex;
     use super::{load_stl, mesh_to_surface, surface_to_mesh};
     use crate::{frame::d3, geometry};
@@ -538,7 +543,8 @@ mod test {
             .join("tests")
             .join("data")
             .join("probe-hemisphere.stl");
-        let surface = load_stl::<F0>(path).unwrap().build().unwrap();
+        let mut file = fs::File::open(path).unwrap();
+        let surface = load_stl::<_, F0>(&mut file).unwrap().build().unwrap();
 
         assert_eq!(surface.faces().len(), 36);
     }

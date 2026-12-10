@@ -4,9 +4,6 @@ pub mod geometry;
 mod spatial;
 pub mod stl;
 
-#[cfg(feature = "cli")]
-pub mod cli;
-
 #[macro_export]
 macro_rules! vector {
     ($x:expr$(,)?) => {
