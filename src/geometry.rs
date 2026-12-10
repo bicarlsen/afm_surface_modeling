@@ -198,6 +198,16 @@ pub struct Builder<In> {
     faces: Vec<FaceIndex>,
 }
 
+impl<In> From<Surface<In>> for Builder<In> {
+    /// Convert a surface back into a builder, e.g. to modify it.
+    fn from(surface: Surface<In>) -> Self {
+        Self {
+            points: surface.points,
+            faces: surface.faces,
+        }
+    }
+}
+
 impl<In> Builder<In> {
     pub fn new(
         points: Vec<Point3<In>>,

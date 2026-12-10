@@ -11,6 +11,7 @@ mod main {
     use bric_afm_surface_modeling::{cli, geometry, stl};
     use clap::Parser;
     use glob::glob;
+    use std::path::Path;
 
     struct R;
     struct P;
@@ -48,8 +49,8 @@ mod main {
     }
 
     fn probe(args: cli::Probe) {
-        let mut reference = stl::load_stl::<R>(&args.reference).unwrap();
-        let mut probe = stl::load_stl::<P>(&args.probe).unwrap();
+        let mut reference = load::<R>(&args.reference);
+        let mut probe = load::<P>(&args.probe);
         reference.remove_duplicates(geometry::RetainDuplicate::Max);
         probe.remove_duplicates(geometry::RetainDuplicate::Min);
         if let Some(scale) = args.scale {
@@ -76,5 +77,24 @@ mod main {
                 .unwrap(),
         };
         stl::save_stl(&trace, args.out).unwrap();
+    }
+
+    /// Load a surface from an `.stl` or `.surface` file, based on its extension.
+    fn load<In>(path: &Path) -> geometry::Builder<In> {
+        let ext = path
+            .extension()
+            .map(|ext| ext.to_string_lossy().to_lowercase());
+        match ext.as_deref() {
+            Some("stl") => stl::load_stl(path)
+                .unwrap_or_else(|err| panic!("could not load {}: {err:?}", path.display())),
+            Some(ext) if ext == geometry::SURFACE_FILE_EXT => geometry::Surface::load(path)
+                .unwrap_or_else(|err| panic!("could not load {}: {err:?}", path.display()))
+                .into(),
+            _ => panic!(
+                "unsupported file type: {}. Expected a `.stl` or `.{}` file.",
+                path.display(),
+                geometry::SURFACE_FILE_EXT
+            ),
+        }
     }
 }
