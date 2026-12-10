@@ -11,7 +11,6 @@ mod main {
     use bric_afm_surface_modeling::{cli, geometry, stl};
     use clap::Parser;
     use glob::glob;
-    use std::fmt;
 
     struct R;
     struct P;
@@ -34,13 +33,17 @@ mod main {
         }
 
         for path in paths.iter() {
-            let filename = path.file_name().unwrap();
-            let filename = format!("{}{}", args.prefix, filename.to_string_lossy());
-            let outpath = path.parent().unwrap().join(filename);
-
             let surface = stl::load_stl::<R>(path).unwrap().build().unwrap();
-            // TODO: serialize surfaces
-            stl::save_stl(&surface, outpath).unwrap()
+            let mut filename = path.clone();
+            filename.set_extension("");
+            let filename = filename.file_name().unwrap().to_string_lossy();
+            let filename = if let Some(prefix) = &args.prefix {
+                format!("{prefix}{filename}.{}", geometry::SURFACE_FILE_EXT)
+            } else {
+                format!("{filename}.{}", geometry::SURFACE_FILE_EXT)
+            };
+            let outpath = path.parent().unwrap().join(filename);
+            surface.save(outpath).unwrap();
         }
     }
 
@@ -55,9 +58,22 @@ mod main {
 
         let reference = reference.build().unwrap();
         let probe = probe.build().unwrap();
+
+        let anchor = probe.center();
+        let anchor = match args.anchor_offset.as_deref() {
+            None => anchor,
+            Some([dx, dy]) => {
+                let scale = args.scale.unwrap_or(1.);
+                geometry::Point2::build(anchor.x() + dx * scale, anchor.y() + dy * scale)
+            }
+            Some(_) => unreachable!("clap requires exactly 2 values"),
+        };
+
         let trace = match args.grid {
-            None => reference.height_probe(&probe).unwrap(),
-            Some(grid) => reference.height_probe_on_grid(&probe, grid, grid).unwrap(),
+            None => reference.height_probe(&probe, &anchor).unwrap(),
+            Some(grid) => reference
+                .height_probe_on_grid(&probe, &anchor, grid, grid)
+                .unwrap(),
         };
         stl::save_stl(&trace, args.out).unwrap();
     }

@@ -6,14 +6,18 @@ edition = "2024"
 [dependencies]
 nalgebra = "0.35"
 uom = "0.38"
-approx = { version = "0.5.1", optional = true }                    # pin to version used by `geo`
+approx = { version = "0.5.1", optional = true } # pin to version used by `geo`
 geo = "0.34"
 rayon = "1.12"
 derive_more = { version = "2.1", features = ["from", "deref"] }
 truck-polymesh = "0.6"
 clap = { version = "4.6", optional = true, features = ["derive"] }
-i_overlay = "9.2.1"
+i_overlay = "9.3.0"
 glob = "0.3.4"
+serde = { version = "1.0.230", features = ["derive"] }
+bincode = { version = "2.0.1", features = [ # 2.0.1 is the last stable release, 3.0.0 is a yank
+    "serde",
+] }
 
 [features]
 default = ["approx"]

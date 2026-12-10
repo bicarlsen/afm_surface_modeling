@@ -2,8 +2,14 @@
 
 use truck_polymesh::InnerSpace;
 
-use crate::{frame, geometry};
-use std::{cmp, collections::BTreeMap, fs, path::Path};
+use crate::{geometry, spatial};
+use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
+use std::{
+    cmp,
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 /// Load an STL file into a [`Surface`](crate::geometry::Surface).
 pub fn load_stl<In>(path: impl AsRef<Path>) -> Result<geometry::Builder<In>, LoadError> {
@@ -29,7 +35,14 @@ fn idx_to_vertex(idx: usize) -> truck_polymesh::StandardVertex {
     }
 }
 
-/// Convert a mesh to a surface. The first point encountered is retained.
+/// Convert a mesh to a surface.
+///
+/// Faces that are shadowed, i.e. completely covered by faces above them, are removed.
+/// Vertical faces (e.g. walls) have no area in the domain and so can not be covered.
+/// They are retained only if all of their points are on a visible non-vertical face,
+/// so walls joining visible faces (e.g. a step) are kept while walls leading to shadowed
+/// points (e.g. the sides of a solid) are removed.
+/// Points may therefore share an (x, y) position.
 fn mesh_to_surface<In>(
     mesh: truck_polymesh::PolygonMesh,
 ) -> Result<geometry::Builder<In>, geometry::error::Surface> {
@@ -76,100 +89,51 @@ fn mesh_to_surface<In>(
 
     let positions = mesh.positions();
     let triangles = mesh.tri_faces();
-    let mut triangle_xmin = Vec::with_capacity(triangles.len());
-    let mut triangle_xmax = Vec::with_capacity(triangles.len());
-    let mut triangle_ymin = Vec::with_capacity(triangles.len());
-    let mut triangle_ymax = Vec::with_capacity(triangles.len());
-    let mut triangle_zmax = Vec::with_capacity(triangles.len());
-    let mut triangle_boundaries = Vec::with_capacity(triangles.len());
-    triangles.iter().enumerate().for_each(|(idx, triangle)| {
-        let boundary = triangle_bounding_box(triangle, mesh.positions());
-        triangle_xmin.push((idx, boundary.xmin));
-        triangle_xmax.push((idx, boundary.xmax));
-        triangle_ymin.push((idx, boundary.ymin));
-        triangle_ymax.push((idx, boundary.ymax));
-        triangle_zmax.push((idx, boundary.zmax));
-        triangle_boundaries.push(boundary);
-    });
-    triangle_xmin.sort_by(|(_, a), (_, b)| a.total_cmp(b));
-    triangle_xmax.sort_by(|(_, a), (_, b)| a.total_cmp(b));
-    triangle_ymin.sort_by(|(_, a), (_, b)| a.total_cmp(b));
-    triangle_ymax.sort_by(|(_, a), (_, b)| a.total_cmp(b));
-    triangle_zmax.sort_by(|(_, a), (_, b)| a.total_cmp(b));
-    let (xmin_idx, xmin_val): (Vec<_>, Vec<_>) = triangle_xmin.into_iter().unzip();
-    let (xmax_idx, xmax_val): (Vec<_>, Vec<_>) = triangle_xmax.into_iter().unzip();
-    let (ymin_idx, ymin_val): (Vec<_>, Vec<_>) = triangle_ymin.into_iter().unzip();
-    let (ymax_idx, ymax_val): (Vec<_>, Vec<_>) = triangle_ymax.into_iter().unzip();
-    let (zmax_idx, zmax_val): (Vec<_>, Vec<_>) = triangle_zmax.into_iter().unzip();
+    let triangle_boundaries = triangles
+        .iter()
+        .map(|triangle| triangle_bounding_box(triangle, positions))
+        .collect::<Vec<_>>();
+    let triangle_bboxes = triangle_boundaries
+        .iter()
+        .map(|bbox| [[bbox.xmin, bbox.ymin], [bbox.xmax, bbox.ymax]])
+        .collect::<Vec<_>>();
+    let triangle_grid = spatial::Grid::new(
+        spatial::bbox(positions.iter().map(|pos| [pos.x, pos.y])),
+        &triangle_bboxes,
+    );
+
+    let vertical = triangles
+        .iter()
+        .map(|triangle| is_vertical(triangle, positions))
+        .collect::<Vec<_>>();
 
     let surface_triangles = triangles
-        .iter()
+        .par_iter()
         .enumerate()
         .filter(|(idx, triangle)| {
-            let bounding_box = &triangle_boundaries[*idx];
-            let mut idx_x_min = match xmax_val.binary_search_by(|a| a.total_cmp(&bounding_box.xmin))
-            {
-                Ok(idx) => idx,
-                Err(idx) => idx,
-            };
-            let mut idx_x_max = match xmin_val.binary_search_by(|a| a.total_cmp(&bounding_box.xmax))
-            {
-                Ok(idx) => idx,
-                Err(idx) => idx,
-            };
-            let mut idx_y_min = match ymax_val.binary_search_by(|a| a.total_cmp(&bounding_box.ymin))
-            {
-                Ok(idx) => idx,
-                Err(idx) => idx,
-            };
-            let mut idx_y_max = match ymin_val.binary_search_by(|a| a.total_cmp(&bounding_box.ymax))
-            {
-                Ok(idx) => idx,
-                Err(idx) => idx,
-            };
-            let mut idx_z_min = match zmax_val.binary_search_by(|a| a.total_cmp(&bounding_box.zmin))
-            {
-                Ok(idx) => idx,
-                Err(idx) => idx,
-            };
-            while idx_x_min < xmax_val.len() - 1 && bounding_box.xmin == xmax_val[idx_x_min + 1] {
-                idx_x_min += 1;
-            }
-            while idx_x_max > 0 && bounding_box.xmax == xmin_val[idx_x_max - 1] {
-                idx_x_max -= 1;
-            }
-            while idx_y_min < ymax_val.len() - 1 && bounding_box.ymin == ymax_val[idx_y_min + 1] {
-                idx_y_min += 1;
-            }
-            while idx_y_max > 0 && bounding_box.ymax == ymin_val[idx_y_max - 1] {
-                idx_y_max -= 1;
-            }
-            while idx_z_min < zmax_val.len() - 1 && bounding_box.zmin == zmax_val[idx_z_min + 1] {
-                idx_z_min += 1;
+            if vertical[*idx] {
+                // Visibility of vertical faces is decided once all other faces are known.
+                return true;
             }
 
-            let mut above = vec![true; triangles.len()];
-            above[*idx] = false;
-            xmin_idx.iter().skip(idx_x_max).for_each(|idx| {
-                above[*idx] = false;
+            // Triangles that may cover this one:
+            // their domains overlap with non-zero area and they are not entirely below.
+            let bounding_box = &triangle_boundaries[*idx];
+            let mut above = Vec::new();
+            triangle_grid.for_each_in(triangle_bboxes[*idx], |other| {
+                let other_box = &triangle_boundaries[other];
+                if other != *idx
+                    && other_box.xmin < bounding_box.xmax
+                    && other_box.xmax > bounding_box.xmin
+                    && other_box.ymin < bounding_box.ymax
+                    && other_box.ymax > bounding_box.ymin
+                    && other_box.zmax > bounding_box.zmin
+                {
+                    above.push(other);
+                }
             });
-            xmax_idx.iter().take(idx_x_min).for_each(|idx| {
-                above[*idx] = false;
-            });
-            ymin_idx.iter().skip(idx_y_max).for_each(|idx| {
-                above[*idx] = false;
-            });
-            ymax_idx.iter().take(idx_y_min).for_each(|idx| {
-                above[*idx] = false;
-            });
-            zmax_idx.iter().take(idx_z_min).for_each(|idx| {
-                above[*idx] = false;
-            });
-            let above = above
-                .into_iter()
-                .enumerate()
-                .filter_map(|(idx, above)| above.then_some(idx))
-                .collect::<Vec<_>>();
+            above.sort();
+            above.dedup();
 
             let target = triangle
                 .iter()
@@ -179,6 +143,7 @@ fn mesh_to_surface<In>(
 
             let cover = above
                 .iter()
+                .filter(|idx| !vertical[**idx])
                 .filter_map(|idx| {
                     let ctri = &triangles[*idx];
                     let cover_triangle = ctri
@@ -223,20 +188,27 @@ fn mesh_to_surface<In>(
                 );
             }
 
-            let coordinate_scale = target
-                .iter()
-                .flat_map(|point| point.iter())
-                .map(|coordinate| coordinate.abs())
-                .fold(1.0, f64::max);
-            let perimeter = target
-                .iter()
-                .zip(target.iter().cycle().skip(1))
-                .map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]))
-                .sum::<f64>();
-            let area_tolerance = f64::EPSILON * coordinate_scale * perimeter * 4.0;
-            shapes_have_area(&uncovered, area_tolerance)
+            shapes_have_area(&uncovered, area_tolerance(&target))
         })
         .map(|(idx, _)| idx)
+        .collect::<Vec<_>>();
+
+    // Remove vertical faces with a shadowed point,
+    // i.e. a point not on any visible non-vertical face.
+    let visible_points = surface_triangles
+        .iter()
+        .filter(|idx| !vertical[**idx])
+        .flat_map(|idx| triangles[*idx].iter())
+        .map(|point| Point3Ordered(&positions[point.pos]))
+        .collect::<BTreeSet<_>>();
+    let surface_triangles = surface_triangles
+        .into_iter()
+        .filter(|idx| {
+            !vertical[*idx]
+                || triangles[*idx]
+                    .iter()
+                    .all(|point| visible_points.contains(&Point3Ordered(&positions[point.pos])))
+        })
         .collect::<Vec<_>>();
 
     let mut points = Vec::with_capacity(surface_triangles.len() + 2);
@@ -268,6 +240,35 @@ fn mesh_to_surface<In>(
         .collect();
 
     geometry::Surface::builder(points, faces)
+}
+
+/// Minimum area for a shape derived from the projection of `triangle` onto the
+/// domain to be considered non-empty.
+fn area_tolerance(triangle: &[[f64; 2]]) -> f64 {
+    let coordinate_scale = triangle
+        .iter()
+        .flat_map(|point| point.iter())
+        .map(|coordinate| coordinate.abs())
+        .fold(1.0, f64::max);
+    let perimeter = triangle
+        .iter()
+        .zip(triangle.iter().cycle().skip(1))
+        .map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]))
+        .sum::<f64>();
+    f64::EPSILON * coordinate_scale * perimeter * 4.0
+}
+
+/// If the triangle is vertical, i.e. its projection onto the domain has no area.
+fn is_vertical(
+    triangle: &[truck_polymesh::StandardVertex; 3],
+    positions: &[truck_polymesh::Point3],
+) -> bool {
+    let projection = triangle
+        .iter()
+        .map(|pt| positions[pt.pos])
+        .map(|pos| [pos.x, pos.y])
+        .collect::<Vec<[f64; 2]>>();
+    shape_area(std::slice::from_ref(&projection)).abs() <= area_tolerance(&projection)
 }
 
 fn shapes_have_area(shapes: &[Vec<Vec<[f64; 2]>>], min_area: f64) -> bool {
@@ -474,6 +475,59 @@ mod test {
         let surface = mesh_to_surface::<F0>(mesh).unwrap().build().unwrap();
 
         assert_eq!(surface.faces().len(), 1);
+    }
+
+    /// Solid block with a step: upper plateau (z = 2) and lower plateau (z = 1)
+    /// joined by a step wall, on a base (z = 0) with side walls.
+    /// The step wall joins visible faces and must be kept.
+    /// The base and side walls are shadowed and must be removed.
+    #[test]
+    fn mesh_to_surface_keeps_step_wall_removes_shadowed_walls() {
+        struct F0;
+
+        let points = [
+            // upper plateau
+            (0., 0., 2.), // 0
+            (1., 0., 2.), // 1
+            (0., 1., 2.), // 2
+            (1., 1., 2.), // 3
+            // lower plateau
+            (1., 0., 1.), // 4
+            (2., 0., 1.), // 5
+            (1., 1., 1.), // 6
+            (2., 1., 1.), // 7
+            // base
+            (0., 0., 0.), // 8
+            (2., 0., 0.), // 9
+            (0., 1., 0.), // 10
+            (2., 1., 0.), // 11
+        ];
+        let faces = [
+            // plateaus
+            (0, 1, 2),
+            (1, 2, 3),
+            (4, 5, 6),
+            (5, 6, 7),
+            // step wall
+            (1, 3, 4),
+            (3, 4, 6),
+            // base
+            (8, 9, 10),
+            (9, 10, 11),
+            // side walls
+            (0, 2, 8),
+            (2, 8, 10),
+            (5, 7, 9),
+            (7, 9, 11),
+        ];
+        let mesh = std_to_mesh(&points, &faces);
+
+        let surface = mesh_to_surface::<F0>(mesh).unwrap().build().unwrap();
+
+        assert_eq!(surface.faces().len(), 6);
+        let points = surface.points().iter_points().collect::<Vec<_>>();
+        assert_eq!(points.len(), 8);
+        assert!(points.iter().all(|pt| pt.point.z > 0.));
     }
 
     #[test]

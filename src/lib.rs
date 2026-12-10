@@ -1,6 +1,7 @@
 //! Model surfaces of AFM measurements.
 pub mod frame;
 pub mod geometry;
+mod spatial;
 pub mod stl;
 
 #[cfg(feature = "cli")]

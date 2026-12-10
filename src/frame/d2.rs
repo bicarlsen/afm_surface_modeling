@@ -115,6 +115,16 @@ pub mod coordinate {
                 system: PhantomData,
             }
         }
+
+        /// x component.
+        pub fn x(&self) -> f64 {
+            self.point.x
+        }
+
+        /// y component.
+        pub fn y(&self) -> f64 {
+            self.point.y
+        }
     }
 
     impl<In> Default for Coordinate<In> {

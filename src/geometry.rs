@@ -1,7 +1,9 @@
-use crate::frame::{d1, d2, d3};
-use geo::Contains;
+use crate::{
+    frame::{d1, d2, d3},
+    spatial,
+};
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
-use std::{cmp, fmt, marker::PhantomData};
+use std::{cmp, fmt, fs, io, marker::PhantomData, path::Path};
 
 pub type Point1<In> = d1::Coordinate<In>;
 pub type Point2<In> = d2::Coordinate<In>;
@@ -250,128 +252,100 @@ impl<In> Builder<In> {
     }
 
     pub fn build(self) -> Result<Surface<In>, error::Surface> {
+        // Points may share an (x, y) position (e.g. top and bottom of a wall),
+        // but must not be identical.
         let mut duplicates = vec![];
-        let mut marker = 0;
-        for cursor in 0..(self.points.len() - 1) {
-            if self.points.domain[cursor] != self.points.domain[cursor + 1] {
-                if cursor != marker {
-                    let group = (marker..=cursor).collect::<Vec<_>>();
-                    duplicates.push(group);
-                    marker = cursor + 1;
-                } else {
-                    marker += 1;
+        let mut start = 0;
+        while start < self.points.len() {
+            let mut end = start + 1;
+            while end < self.points.len() && self.points.domain[end] == self.points.domain[start] {
+                end += 1;
+            }
+
+            let mut group = (start..end).collect::<Vec<_>>();
+            group.sort_by(|a, b| {
+                self.points.range[*a]
+                    .point
+                    .x
+                    .total_cmp(&self.points.range[*b].point.x)
+            });
+            for same in group.chunk_by(|a, b| self.points.range[*a] == self.points.range[*b]) {
+                if same.len() > 1 {
+                    let mut same = same.to_vec();
+                    same.sort();
+                    duplicates.push(same);
                 }
             }
+
+            start = end;
         }
         if !duplicates.is_empty() {
-            for grp in duplicates.iter() {
-                for idx in grp {
-                    dbg!(&self.points.domain[*idx]);
-                }
-            }
-            // return Err(error::Surface::DuplicatePoints { points: duplicates });
+            return Err(error::Surface::DuplicatePoints { points: duplicates });
         }
 
-        let face_map = self.face_map();
-        let bounding_rect = self.bounding_rect();
-        let face_rects = self.face_rects();
-        let mut face_x_min = face_rects
+        let xy = |idx: usize| {
+            let pt = &self.points.domain[idx].point;
+            [pt.x, pt.y]
+        };
+
+        let [min, max] = spatial::bbox(self.points.iter_domain().map(|pt| [pt.point.x, pt.point.y]));
+        let bounding_rect = geo::Rect::new(
+            geo::coord! {x: min[0], y: min[1]},
+            geo::coord! {x: max[0], y: max[1]},
+        );
+
+        let face_bboxes = self
+            .faces
             .iter()
-            .enumerate()
-            .map(|(idx, rect)| (idx, rect.min().x))
+            .map(|face| spatial::bbox(face.as_slice().map(xy)))
             .collect::<Vec<_>>();
-        let mut face_x_max = face_rects
+        let face_grid = spatial::Grid::new([min, max], &face_bboxes);
+
+        let point_bboxes = (0..self.points.len())
+            .map(|idx| [xy(idx), xy(idx)])
+            .collect::<Vec<_>>();
+        let point_grid = spatial::Grid::new([min, max], &point_bboxes);
+
+        let mut edges = self
+            .faces
             .iter()
-            .enumerate()
-            .map(|(idx, rect)| (idx, rect.max().x))
+            .flat_map(|face| [[face.p1, face.p2], [face.p2, face.p3], [face.p1, face.p3]])
             .collect::<Vec<_>>();
-        let mut face_y_min = face_rects
+        edges.sort();
+        edges.dedup();
+        let edge_bboxes = edges
             .iter()
-            .enumerate()
-            .map(|(idx, rect)| (idx, rect.min().y))
+            .map(|edge| spatial::bbox(edge.map(xy)))
             .collect::<Vec<_>>();
-        let mut face_y_max = face_rects
+        let edge_grid = spatial::Grid::new([min, max], &edge_bboxes);
+
+        let planes = self
+            .faces
             .iter()
-            .enumerate()
-            .map(|(idx, rect)| (idx, rect.max().y))
-            .collect::<Vec<_>>();
-        face_x_min.sort_by(|a, b| a.1.total_cmp(&b.1));
-        face_x_max.sort_by(|a, b| a.1.total_cmp(&b.1));
-        face_y_min.sort_by(|a, b| a.1.total_cmp(&b.1));
-        face_y_max.sort_by(|a, b| a.1.total_cmp(&b.1));
-        let (face_x_min, coord_x_min) = face_x_min.into_iter().unzip();
-        let (face_x_max, coord_x_max) = face_x_max.into_iter().unzip();
-        let (face_y_min, coord_y_min) = face_y_min.into_iter().unzip();
-        let (face_y_max, coord_y_max) = face_y_max.into_iter().unzip();
+            .map(|face| {
+                let [p1, p2, p3] = face.as_slice().map(|idx| {
+                    let xy = &self.points.domain[idx].point;
+                    d3::Point3::new(xy.x, xy.y, self.points.range[idx].point.x)
+                });
+                let v1: d3::Vector3 = p1 - p2;
+                let v2: d3::Vector3 = p1 - p3;
+                let n: d3::Vector3 = v1.cross(&v2);
+                let d = -n.dot(&p1.coords);
+                [n.x, n.y, n.z, d]
+            })
+            .collect();
+
         Ok(Surface {
             points: self.points,
             faces: self.faces,
-            face_map,
+            edges,
+            planes,
             bounding_rect,
-            face_x_min,
-            face_x_max,
-            face_y_min,
-            face_y_max,
-            coord_x_min,
-            coord_x_max,
-            coord_y_min,
-            coord_y_max,
+            face_grid,
+            point_grid,
+            edge_grid,
             system: PhantomData,
         })
-    }
-
-    fn face_map(&self) -> Vec<Vec<usize>> {
-        let mut face_map = Vec::with_capacity(self.points.len());
-        (0..self.points.len()).for_each(|_| face_map.push(vec![]));
-        for (idx, face) in self.faces.iter().enumerate() {
-            face_map[face.p1].push(idx);
-            face_map[face.p2].push(idx);
-            face_map[face.p3].push(idx);
-        }
-        face_map
-    }
-
-    fn bounding_rect(&self) -> geo::Rect {
-        let mut min_x = f64::INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        for pt in self.points.iter_domain().map(|pt| &pt.point) {
-            if pt.x < min_x {
-                min_x = pt.x;
-            } else if pt.x > max_x {
-                max_x = pt.x
-            }
-
-            if pt.y < min_y {
-                min_y = pt.y;
-            } else if pt.y > max_y {
-                max_y = pt.y;
-            }
-        }
-
-        let min = geo::coord! {x: min_x, y: min_y};
-        let max = geo::coord! {x: max_x, y: max_y};
-        geo::Rect::new(min, max)
-    }
-
-    fn face_rects(&self) -> Vec<geo::Rect> {
-        self.faces
-            .iter()
-            .map(|face| {
-                let p1 = self.points.domain[face.p1];
-                let p2 = self.points.domain[face.p2];
-                let p3 = self.points.domain[face.p3];
-                let x_min = f64::min(f64::min(p1.point.x, p2.point.x), p3.point.x);
-                let x_max = f64::max(f64::max(p1.point.x, p2.point.x), p3.point.x);
-                let y_min = f64::min(f64::min(p1.point.y, p2.point.y), p3.point.y);
-                let y_max = f64::max(f64::max(p1.point.y, p2.point.y), p3.point.y);
-
-                let min = geo::coord! {x: x_min, y: y_min};
-                let max = geo::coord! {x: x_max, y: y_max};
-                geo::Rect::new(min, max)
-            })
-            .collect()
     }
 
     pub fn scale(&mut self, scale: f64) {
@@ -459,26 +433,19 @@ impl<In> Builder<In> {
 pub struct Surface<In> {
     points: PointMap<In>,
     faces: Vec<FaceIndex>,
-    /// Map of points to faces that contain it.
-    face_map: Vec<Vec<usize>>,
+    /// Unique edges of the faces, as point indices.
+    edges: Vec<[usize; 2]>,
+    /// Plane of each face as `[nx, ny, nz, d]`, where `n` is the face normal.
+    /// Points on the plane satisfy `n . p + d = 0`.
+    planes: Vec<[f64; 4]>,
     /// Axis-aligned bounding rectangle of entire surface.
     bounding_rect: geo::Rect,
-    // List of face indices sorted by min x coordinate.
-    face_x_min: Vec<usize>,
-    // List of face indices sorted by max x coordinate.
-    face_x_max: Vec<usize>,
-    // List of face indices sorted by min y coordinate.
-    face_y_min: Vec<usize>,
-    // List of face indices sorted by max y coordinate.
-    face_y_max: Vec<usize>,
-    // List of coordinates sorted by min x coordinate.
-    coord_x_min: Vec<f64>,
-    // List of coordinates sorted by max x coordinate.
-    coord_x_max: Vec<f64>,
-    // List of coordinates sorted by min y coordinate.
-    coord_y_min: Vec<f64>,
-    // List of coordinates sorted by max y coordinate.
-    coord_y_max: Vec<f64>,
+    /// Spatial index of faces.
+    face_grid: spatial::Grid,
+    /// Spatial index of points.
+    point_grid: spatial::Grid,
+    /// Spatial index of edges.
+    edge_grid: spatial::Grid,
     system: PhantomData<In>,
 }
 
@@ -511,331 +478,221 @@ where
     In: Send + Sync,
 {
     /// # Returns
-    /// If the given point may be on the bounding edge of the surface.
-    fn coordinate_on_rect_boundary(&self, coordinate: d2::Coordinate<In>) -> bool {
-        ((coordinate.point.x == self.bounding_rect.min().x
-            || coordinate.point.x == self.bounding_rect.max().x)
-            && (coordinate.point.y >= self.bounding_rect.min().y
-                && coordinate.point.y <= self.bounding_rect.max().y))
-            || ((coordinate.point.y == self.bounding_rect.min().y
-                || coordinate.point.y == self.bounding_rect.max().y)
-                && (coordinate.point.x >= self.bounding_rect.min().x
-                    && coordinate.point.x <= self.bounding_rect.max().x))
-    }
-
-    /// # Returns
     /// Index of the matching face.
     ///
     /// # Notes
     /// + If a point belongs to multiple faces (i.e. is a vertex or on an edge)
-    /// a random one is returned.
+    /// the one with the lowest index is returned.
+    /// + Vertical faces contain no points.
+    #[cfg(test)]
     fn face_by_coordinate(&self, coordinate: d2::Coordinate<In>) -> Option<usize> {
-        type Matrix2 = nalgebra::Matrix2<f64>;
-
-        // NB: vertex check must go before bouning rect check.
-        // bounding rect returns false for points on an edge or vertex.
-        if let Ok(idx) = self
-            .points
-            .domain
-            .binary_search_by(|pt| PointMap::point_sort(pt, &coordinate))
-        {
-            return Some(self.face_map[idx][0]);
-        }
-
-        let p0 = coordinate;
-        let coordinate_geo = geo::Coord {
-            x: p0.point.x,
-            y: p0.point.y,
-        };
-        if !self.bounding_rect.contains(&coordinate_geo)
-            && !self.coordinate_on_rect_boundary(coordinate)
-        {
+        let p = [coordinate.point.x, coordinate.point.y];
+        if !self.in_bounds(p) {
             return None;
         }
 
-        let mut idx_x_min = match self
-            .coord_x_min
-            .binary_search_by(|a| a.total_cmp(&p0.point.x))
-        {
-            Ok(idx) => idx,
-            Err(idx) => idx,
-        };
-        let mut idx_x_max = match self
-            .coord_x_max
-            .binary_search_by(|a| a.total_cmp(&p0.point.x))
-        {
-            Ok(idx) => idx,
-            Err(idx) => idx,
-        };
-        let mut idx_y_min = match self
-            .coord_y_min
-            .binary_search_by(|a| a.total_cmp(&p0.point.y))
-        {
-            Ok(idx) => idx,
-            Err(idx) => idx,
-        };
-        let mut idx_y_max = match self
-            .coord_y_max
-            .binary_search_by(|a| a.total_cmp(&p0.point.y))
-        {
-            Ok(idx) => idx,
-            Err(idx) => idx,
-        };
-
-        while idx_x_min < self.coord_x_min.len() - 1
-            && self.coord_x_min[idx_x_min + 1] == p0.point.x
-        {
-            idx_x_min += 1;
-        }
-        while idx_x_max > 0 && self.coord_x_max[idx_x_max - 1] == p0.point.x {
-            idx_x_max -= 1;
-        }
-        while idx_y_min < self.coord_y_min.len() - 1
-            && self.coord_y_min[idx_y_min - 1] == p0.point.y
-        {
-            idx_y_min += 1;
-        }
-        while idx_y_max > 0 && self.coord_y_max[idx_y_max - 1] == p0.point.y {
-            idx_y_max -= 1;
-        }
-
-        let mut faces = vec![false; self.faces.len()];
-        self.face_x_min
-            .iter()
-            .take(idx_x_min)
-            .for_each(|idx| faces[*idx] = true);
-        self.face_x_max
-            .iter()
-            .take(idx_x_max)
-            .for_each(|idx| faces[*idx] = false);
-        self.face_y_min
-            .iter()
-            .skip(idx_y_min)
-            .for_each(|idx| faces[*idx] = false);
-        self.face_y_max
-            .iter()
-            .take(idx_y_max)
-            .for_each(|idx| faces[*idx] = false);
-        let mut faces = faces
-            .into_iter()
-            .enumerate()
-            .filter_map(|(idx, valid)| valid.then_some(idx));
-
-        faces.find(|idx| {
-            let face = &self.faces[*idx];
-            let p1 = &self.points.domain[face.p1].point;
-            let p2 = &self.points.domain[face.p2].point;
-            let p3 = &self.points.domain[face.p3].point;
-
-            let v1 = p1 - p0.point;
-            let v2 = p2 - p0.point;
-            let m = Matrix2::from_row_iterator(vec![v1.x, v1.y, v2.x, v2.y].into_iter());
-            if m.determinant() == 0. && v1.dot(&v2) < 0. {
-                return true;
-            }
-            let v1 = p2 - p0.point;
-            let v2 = p3 - p0.point;
-            let m = Matrix2::from_row_iterator(vec![v1.x, v1.y, v2.x, v2.y].into_iter());
-            if m.determinant() == 0. && v1.dot(&v2) < 0. {
-                return true;
-            }
-            let v1 = p3 - p0.point;
-            let v2 = p1 - p0.point;
-            let m = Matrix2::from_row_iterator(vec![v1.x, v1.y, v2.x, v2.y].into_iter());
-            if m.determinant() == 0. && v1.dot(&v2) < 0. {
-                return true;
-            }
-
-            let p1 = geo::Coord { x: p1.x, y: p1.y };
-            let p2 = geo::Coord { x: p2.x, y: p2.y };
-            let p3 = geo::Coord { x: p3.x, y: p3.y };
-            let tri = geo::Triangle(p1, p2, p3);
-            tri.contains(&coordinate_geo)
+        self.face_grid.at(p).iter().copied().find(|face| {
+            let [a, b, c] = self.face_domain(*face);
+            spatial::triangle_contains(a, b, c, p)
         })
     }
 
     /// Calculate the height of a point on the surface.
+    /// Where faces meet at different heights (e.g. the top and bottom of a vertical wall)
+    /// the highest is used.
     ///
     /// # Returns
     /// `None` if the point is not within the bounds of the surface.
     pub fn height(&self, coordinate: d2::Coordinate<In>) -> Option<f64> {
-        let face = self.face_by_coordinate(coordinate)?;
-        let (p1, p2, p3) = self.coordinates_of_face(face);
-        let v1: d3::Vector3 = p1.point - p2.point;
-        let v2: d3::Vector3 = p1.point - p3.point;
-        let n: d3::Vector3 = v1.cross(&v2);
-        let d = -n.dot(&p1.point.coords);
-
-        let z = -(n.x * coordinate.point.x + n.y * coordinate.point.y + d) / n.z;
-        Some(z)
+        self.height_at([coordinate.point.x, coordinate.point.y])
     }
 
-    /// Calculates the surface created by probing one surface over another.
-    /// Points are clipped if the probe does not fully intersect the surface.
+    /// Probe the surface with the probe's anchor placed over each sample point.
+    ///
+    /// The probe is lowered onto the surface until it makes contact.
+    /// Parts of the probe not over the surface make no contact.
+    /// The resulting point is the position of the probe's anchor.
     ///
     /// # Args
-    /// + `probe`: Probe surface.intersect with the surface to generate a new surface.
-    /// e.g. If the prob is so large that it does not fully intersect with the surface
-    /// at more than two points, a surface can not be constructed.
-    /// + `points`: Points to probe on the surface.
-    ///
-    /// # Returns
-    /// `Err` if the probe does not sufficiently intersect with the surface.
-    fn height_probe_points<P>(
+    /// + `probe`: Probe surface.
+    /// + `anchor`: Point on the probe placed over each sample point.
+    /// + `samples`: Domain points to probe. Points not on the surface are not probed.
+    /// + `faces`: Faces of the resulting surface, as indices of `samples`.
+    /// Faces with a sample that is not probed are dropped.
+    fn probe_samples<P>(
         &self,
         probe: &Surface<P>,
-        points: &[d2::Coordinate<In>],
-    ) -> Result<Surface<In>, InsufficientIntersection<In>>
+        anchor: &Point2<P>,
+        samples: &[[f64; 2]],
+        faces: Vec<FaceIndex>,
+    ) -> Result<Surface<In>, ProbeError<In>>
     where
         P: Send + Sync,
     {
-        let sample_pts = points
-            .into_iter()
-            .enumerate()
-            .map(|(idx, ref_pt)| (idx, ref_pt, &probe.points.domain))
+        let anchor = [anchor.point.x, anchor.point.y];
+        let anchor_z = probe
+            .height_at(anchor)
+            .ok_or(ProbeError::AnchorNotOnProbe)?;
+
+        let heights = samples
+            .par_iter()
+            .map(|sample| {
+                self.height_at(*sample)?;
+                let origin = [sample[0] - anchor[0], sample[1] - anchor[1]];
+                let height = self.contact_height(probe, origin)?;
+                Some(height + anchor_z)
+            })
             .collect::<Vec<_>>();
 
-        let (idx, points) = sample_pts
+        let faces = faces
             .into_iter()
-            .filter_map(|(idx, ref_pt, probe_pts)| {
-                let probe_origin = d2::Vector::<In>::build(ref_pt.point.x, ref_pt.point.y);
-                let ref_to_probe = unsafe { d2::Translation::new(probe_origin) };
-
-                let height = probe_pts
-                    .par_iter()
-                    .map(|probe_pt| {
-                        let ref_pt = ref_to_probe * *probe_pt;
-                        let ref_h = self.height(ref_pt)?;
-                        let probe_h = probe.height(*probe_pt)?;
-                        Some(ref_h - probe_h)
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-
-                let height = height
-                    .into_iter()
-                    .max_by(|h1, h2| h1.total_cmp(h2))
-                    .unwrap();
-
-                let coord = d3::Coordinate::<In>::build(ref_pt.point.x, ref_pt.point.y, height);
-                Some((idx, coord))
-            })
-            .collect::<(Vec<_>, Vec<_>)>();
-        if points.len() < 3 {
-            return Err(InsufficientIntersection {
-                coordinates: points,
-            });
+            .filter(|face| face.as_slice().iter().all(|pt| heights[*pt].is_some()))
+            .collect::<Vec<_>>();
+        if faces.is_empty() {
+            let coordinates = samples
+                .iter()
+                .zip(heights)
+                .filter_map(|(sample, height)| {
+                    height.map(|height| Point3::build(sample[0], sample[1], height))
+                })
+                .collect();
+            return Err(ProbeError::InsufficientIntersection(
+                InsufficientIntersection { coordinates },
+            ));
         }
 
-        let mut pt_map = vec![None; self.points.len()];
-        for (dst, src) in idx.into_iter().enumerate() {
-            let _ = pt_map[src].insert(dst);
+        // keep only samples that are part of a face
+        let mut pt_map = vec![None; samples.len()];
+        let mut points = vec![];
+        for face in faces.iter() {
+            for pt in face.as_slice() {
+                if pt_map[pt].is_none() {
+                    pt_map[pt] = Some(points.len());
+                    points.push(Point3::build(
+                        samples[pt][0],
+                        samples[pt][1],
+                        heights[pt].unwrap(),
+                    ));
+                }
+            }
+        }
+        let faces = faces
+            .into_iter()
+            .map(|face| face.as_slice().map(|pt| pt_map[pt].unwrap()))
+            .map(|[p1, p2, p3]| FaceIndex::new(p1, p2, p3))
+            .collect::<Vec<_>>();
+
+        let surface = Builder::new(points, faces).expect("faces only reference probed points");
+        Ok(surface.build().expect("samples are unique"))
+    }
+
+    /// Calculates the surface created by probing one surface with another.
+    /// The probe's anchor is placed over each vertex of the surface.
+    /// Vertices sharing a domain position (e.g. the top and bottom of a wall)
+    /// are probed once.
+    ///
+    /// # Args
+    /// + `probe`: Probe surface.
+    /// + `anchor`: Point on the probe placed over each vertex,
+    /// e.g. [`Surface::center`] of the probe.
+    ///
+    /// # Returns
+    /// `Err` if the anchor is not on the probe, or if no faces could be probed.
+    pub fn height_probe<P>(
+        &self,
+        probe: &Surface<P>,
+        anchor: &Point2<P>,
+    ) -> Result<Surface<In>, ProbeError<In>>
+    where
+        P: Send + Sync,
+    {
+        // Domain is sorted, so points sharing a position are adjacent.
+        let mut samples: Vec<[f64; 2]> = Vec::with_capacity(self.points.len());
+        let mut sample_of = Vec::with_capacity(self.points.len());
+        for point in 0..self.points.len() {
+            let xy = self.xy(point);
+            if samples.last() != Some(&xy) {
+                samples.push(xy);
+            }
+            sample_of.push(samples.len() - 1);
         }
 
         let mut faces = self
             .faces
-            // .par_iter()
             .iter()
-            .filter(|face| {
-                pt_map[face.p1].is_some() && pt_map[face.p2].is_some() && pt_map[face.p3].is_some()
-            })
-            .cloned()
+            .map(|face| face.as_slice().map(|pt| sample_of[pt]))
+            .filter(|[p1, p2, p3]| p1 != p2 && p2 != p3 && p1 != p3)
+            .map(|[p1, p2, p3]| FaceIndex::new(p1, p2, p3))
             .collect::<Vec<_>>();
+        faces.sort();
+        faces.dedup();
 
-        for face in faces.iter_mut() {
-            face.p1 = pt_map[face.p1].unwrap();
-            face.p2 = pt_map[face.p2].unwrap();
-            face.p3 = pt_map[face.p3].unwrap();
-        }
-
-        let mut islands = vec![true; points.len()];
-        for face in faces.iter() {
-            islands[face.p1] = false;
-            islands[face.p2] = false;
-            islands[face.p3] = false;
-        }
-        let pt_map = (0..points.len())
-            .scan(0, |cursor, idx| {
-                if islands[idx] {
-                    Some(None)
-                } else {
-                    let dst = Some(*cursor);
-                    *cursor += 1;
-                    Some(dst)
-                }
-            })
-            .collect::<Vec<_>>();
-
-        let points = points
-            .into_iter()
-            .zip(islands)
-            .filter_map(|(pt, island)| (!island).then_some(pt))
-            .collect();
-        for face in faces.iter_mut() {
-            face.p1 = pt_map[face.p1].unwrap();
-            face.p2 = pt_map[face.p2].unwrap();
-            face.p3 = pt_map[face.p3].unwrap();
-        }
-
-        let surface = Builder::new(points, faces).unwrap();
-        Ok(surface.build().unwrap())
+        self.probe_samples(probe, anchor, &samples, faces)
     }
 
-    /// Calculates the surface created by tracing one surface over another.
-    /// Samples are taken at each vertex.
-    /// Points are clipped if the probe does not fully intersect the surface.
+    /// Calculates the surface created by probing one surface with another.
+    /// The bounding rectangle of the surface is divided into `grid_x` by `grid_y` cells,
+    /// and the probe's anchor is placed over the center of each cell that is on the surface.
     ///
     /// # Args
-    /// + `probe`: Probe surface.intersect with the surface to generate a new surface.
-    /// e.g. If the prob is so large that it does not fully intersect with the surface
-    /// at more than two points, a surface can not be constructed.
+    /// + `probe`: Probe surface.
+    /// + `anchor`: Point on the probe placed over each grid point,
+    /// e.g. [`Surface::center`] of the probe.
+    /// + `grid_x`: Number of grid divisions in the x direction.
+    /// + `grid_y`: Number of grid divisions in the y direction.
     ///
     /// # Returns
-    /// `Err` if the probe does not sufficiently intersect with the surface.
-    pub fn height_probe<P>(
-        &self,
-        probe: &Surface<P>,
-    ) -> Result<Surface<In>, InsufficientIntersection<In>>
-    where
-        P: Send + Sync,
-    {
-        self.height_probe_points(probe, &self.points.domain)
-    }
-
-    /// Calculates the surface created by probing one surface over another.
-    /// This surface `grid` division lines evenly distributed along the
-    /// x and y directions. A measurement is taken at each grid line intersection.
-    /// Points are clipped if the probe does not fully intersect the surface.
-    ///
-    /// # Args
-    /// + `probe`: Probe surface.intersect with the surface to generate a new surface.
-    /// e.g. If the prob is so large that it does not fully intersect with the surface
-    /// at more than two points, a surface can not be constructed.
-    /// + `grid_x`: Number of grid divisions in both the x direction.
-    /// + `grid_y`: Number of grid divisions in both the y direction.
-    ///
-    /// # Returns
-    /// `Err` if the probe does not sufficiently intersect with the surface.
+    /// `Err` if the anchor is not on the probe, or if no faces could be probed.
     pub fn height_probe_on_grid<P>(
         &self,
         probe: &Surface<P>,
+        anchor: &Point2<P>,
         grid_x: usize,
         grid_y: usize,
-    ) -> Result<Surface<In>, InsufficientIntersection<In>>
+    ) -> Result<Surface<In>, ProbeError<In>>
     where
         P: Send + Sync,
     {
-        let mut points = Vec::<d2::coordinate::Coordinate<In>>::with_capacity(grid_x * grid_y);
+        let mut samples = Vec::with_capacity(grid_x * grid_y);
         let step_x = self.bounding_rect.width() / grid_x as f64;
         let step_y = self.bounding_rect.height() / grid_y as f64;
         for idx_y in 0..grid_y {
             let pt_y = self.bounding_rect.min().y + step_y * (idx_y as f64 + 0.5);
             for idx_x in 0..grid_x {
                 let pt_x = self.bounding_rect.min().x + step_x * (idx_x as f64 + 0.5);
-                points.push(d2::coordinate::Coordinate::build(pt_x, pt_y));
+                samples.push([pt_x, pt_y]);
             }
         }
 
-        self.height_probe_points(probe, &points)
+        let idx = |x: usize, y: usize| y * grid_x + x;
+        let mut faces = Vec::with_capacity(2 * grid_x * grid_y);
+        for y in 0..grid_y.saturating_sub(1) {
+            for x in 0..grid_x.saturating_sub(1) {
+                faces.push(FaceIndex::new(idx(x, y), idx(x + 1, y), idx(x + 1, y + 1)));
+                faces.push(FaceIndex::new(idx(x, y), idx(x + 1, y + 1), idx(x, y + 1)));
+            }
+        }
+
+        self.probe_samples(probe, anchor, &samples, faces)
+    }
+}
+
+/// Error probing a surface.
+pub enum ProbeError<In> {
+    /// The probe's anchor is not on the probe.
+    AnchorNotOnProbe,
+    /// The probe does not sufficiently intersect with the surface to create a surface.
+    InsufficientIntersection(InsufficientIntersection<In>),
+}
+
+impl<In> fmt::Debug for ProbeError<In> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AnchorNotOnProbe => write!(f, "AnchorNotOnProbe"),
+            Self::InsufficientIntersection(err) => {
+                f.debug_tuple("InsufficientIntersection").field(err).finish()
+            }
+        }
     }
 }
 
@@ -853,34 +710,120 @@ impl<In> fmt::Debug for InsufficientIntersection<In> {
 }
 
 impl<In> Surface<In> {
-    /// Domain coordinates (xy) associated with the given face.
-    fn domain_coordinates_of_face(&self, face: usize) -> (&Point2<In>, &Point2<In>, &Point2<In>) {
-        let face = &self.faces[face];
-        (
-            &self.points.domain[face.p1],
-            &self.points.domain[face.p2],
-            &self.points.domain[face.p3],
-        )
+    /// Center of the surface's bounding rectangle.
+    pub fn center(&self) -> Point2<In> {
+        let center = self.bounding_rect.center();
+        Point2::build(center.x, center.y)
     }
 
-    /// Range coordinates (z) associated with the given face.
-    fn range_coordinates_of_face(&self, face: usize) -> (&Point1<In>, &Point1<In>, &Point1<In>) {
-        let face = &self.faces[face];
-        (
-            &self.points.range[face.p1],
-            &self.points.range[face.p2],
-            &self.points.range[face.p3],
-        )
+    /// Domain coordinate `[x, y]` of a point.
+    #[inline]
+    fn xy(&self, point: usize) -> [f64; 2] {
+        let pt = &self.points.domain[point].point;
+        [pt.x, pt.y]
     }
 
-    /// Range coordinates (z) associated with the given face.
-    fn coordinates_of_face(&self, face: usize) -> (Point3<In>, Point3<In>, Point3<In>) {
-        let (p1, p2, p3) = self.domain_coordinates_of_face(face);
-        let (z1, z2, z3) = self.range_coordinates_of_face(face);
-        let p1 = Point3::build(p1.point.x, p1.point.y, z1.point.x);
-        let p2 = Point3::build(p2.point.x, p2.point.y, z2.point.x);
-        let p3 = Point3::build(p3.point.x, p3.point.y, z3.point.x);
-        (p1, p2, p3)
+    /// Range coordinate (z) of a point.
+    #[inline]
+    fn z(&self, point: usize) -> f64 {
+        self.points.range[point].point.x
+    }
+
+    /// Domain coordinates of the given face's points.
+    #[inline]
+    fn face_domain(&self, face: usize) -> [[f64; 2]; 3] {
+        self.faces[face].as_slice().map(|point| self.xy(point))
+    }
+
+    /// If the domain point is within the closed bounding rectangle of the surface.
+    #[inline]
+    fn in_bounds(&self, point: [f64; 2]) -> bool {
+        let min = self.bounding_rect.min();
+        let max = self.bounding_rect.max();
+        point[0] >= min.x && point[0] <= max.x && point[1] >= min.y && point[1] <= max.y
+    }
+
+    /// Height of the surface at a domain point.
+    /// Where faces meet at different heights (e.g. the top and bottom of a vertical wall)
+    /// the highest is used.
+    ///
+    /// # Returns
+    /// `None` if the point is not on the surface.
+    fn height_at(&self, point: [f64; 2]) -> Option<f64> {
+        if !self.in_bounds(point) {
+            return None;
+        }
+
+        let mut height: Option<f64> = None;
+        for face in self.face_grid.at(point) {
+            let [a, b, c] = self.face_domain(*face);
+            if !spatial::triangle_contains(a, b, c, point) {
+                continue;
+            }
+            let [nx, ny, nz, d] = self.planes[*face];
+            let z = -(nx * point[0] + ny * point[1] + d) / nz;
+            height = Some(height.map_or(z, |h| h.max(z)));
+        }
+        height
+    }
+
+    /// Height of the probe's origin when it is placed at `origin` and lowered onto the surface,
+    /// i.e. the lowest height at which the probe does not pass through the surface.
+    /// Parts of the probe not over the surface make no contact.
+    ///
+    /// Both surfaces are piecewise linear, so the contact occurs at one of
+    /// + a probe vertex over a surface face,
+    /// + a surface vertex under a probe face, or
+    /// + a crossing of a probe edge and a surface edge (in the domain).
+    /// All three are checked, so the result is exact.
+    /// The surface's boundary edges are included in the edges,
+    /// so this also holds where the probe extends past the surface.
+    ///
+    /// # Returns
+    /// `None` if the probe is not over the surface.
+    fn contact_height<P>(&self, probe: &Surface<P>, origin: [f64; 2]) -> Option<f64> {
+        let translate = |[x, y]: [f64; 2]| [x + origin[0], y + origin[1]];
+        let mut height = f64::NEG_INFINITY;
+
+        // probe vertex over surface face
+        for point in 0..probe.points.len() {
+            if let Some(z_surface) = self.height_at(translate(probe.xy(point))) {
+                height = height.max(z_surface - probe.z(point));
+            }
+        }
+
+        // surface vertex under probe face
+        let probe_min = probe.bounding_rect.min();
+        let probe_max = probe.bounding_rect.max();
+        let footprint = [
+            translate([probe_min.x, probe_min.y]),
+            translate([probe_max.x, probe_max.y]),
+        ];
+        self.point_grid.for_each_in(footprint, |point| {
+            let [x, y] = self.xy(point);
+            if let Some(z_probe) = probe.height_at([x - origin[0], y - origin[1]]) {
+                height = height.max(self.z(point) - z_probe);
+            }
+        });
+
+        // probe edge crossing surface edge
+        for [p0, p1] in probe.edges.iter().copied() {
+            let a0 = translate(probe.xy(p0));
+            let a1 = translate(probe.xy(p1));
+            let (za0, za1) = (probe.z(p0), probe.z(p1));
+            self.edge_grid.for_each_in(spatial::bbox([a0, a1]), |edge| {
+                let [q0, q1] = self.edges[edge];
+                if let Some((t, s)) =
+                    spatial::segment_intersection(a0, a1, self.xy(q0), self.xy(q1))
+                {
+                    let z_surface = self.z(q0) + s * (self.z(q1) - self.z(q0));
+                    let z_probe = za0 + t * (za1 - za0);
+                    height = height.max(z_surface - z_probe);
+                }
+            });
+        }
+
+        (height > f64::NEG_INFINITY).then_some(height)
     }
 
     pub fn point_grid(&self, x_divs: usize, y_divs: usize) -> Vec<Point2<In>> {
@@ -925,21 +868,111 @@ impl<In> PartialEq for Surface<In> {
     }
 }
 
+/// Version of the serialized [`Surface`] format.
+const SURFACE_FORMAT_VERSION: u32 = 1;
+
+/// Canonical extension for a surface file (i.e. `surface`).
+/// Does not include a dot (`.`) prefix.
+pub const SURFACE_FILE_EXT: &str = "surface";
+
+/// Serialized form of a [`Surface`].
+///
+/// Only the points and faces are stored.
+/// All derived data (face map, bounding rect, sorted face indices)
+/// is rebuilt on deserialization.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SurfaceRepr {
+    version: u32,
+    /// `[x, y, z]` of each point.
+    points: Vec<[f64; 3]>,
+    /// Point indices of each face.
+    faces: Vec<[usize; 3]>,
+}
+
+impl<In> From<&Surface<In>> for SurfaceRepr {
+    fn from(surface: &Surface<In>) -> Self {
+        Self {
+            version: SURFACE_FORMAT_VERSION,
+            points: surface
+                .points
+                .iter_points()
+                .map(|pt| [pt.point.x, pt.point.y, pt.point.z])
+                .collect(),
+            faces: surface.faces.iter().map(|face| face.as_slice()).collect(),
+        }
+    }
+}
+
+impl<In> TryFrom<SurfaceRepr> for Surface<In> {
+    type Error = error::Deserialize;
+    fn try_from(repr: SurfaceRepr) -> Result<Self, Self::Error> {
+        if repr.version != SURFACE_FORMAT_VERSION {
+            return Err(error::Deserialize::UnsupportedVersion(repr.version));
+        }
+
+        let points = repr
+            .points
+            .into_iter()
+            .map(|[x, y, z]| Point3::build(x, y, z))
+            .collect();
+        let faces = repr
+            .faces
+            .into_iter()
+            .map(|[p1, p2, p3]| FaceIndex::new(p1, p2, p3))
+            .collect::<Vec<_>>();
+        Ok(Builder::new(points, faces)?.build()?)
+    }
+}
+
+impl<In> serde::Serialize for Surface<In> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        SurfaceRepr::from(self).serialize(serializer)
+    }
+}
+
+impl<'de, In> serde::Deserialize<'de> for Surface<In> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let repr = SurfaceRepr::deserialize(deserializer)?;
+        Self::try_from(repr).map_err(|err| serde::de::Error::custom(format!("{err:?}")))
+    }
+}
+
+impl<In> Surface<In> {
+    /// Save the surface to a file in a compact binary format.
+    /// Load it again with [`Surface::load`].
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), error::Io> {
+        let file = fs::File::create(path)?;
+        let mut writer = io::BufWriter::new(file);
+        bincode::serde::encode_into_std_write(
+            SurfaceRepr::from(self),
+            &mut writer,
+            bincode::config::standard(),
+        )?;
+        io::Write::flush(&mut writer)?;
+        Ok(())
+    }
+
+    /// Load a surface saved with [`Surface::save`].
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, error::Io> {
+        let file = fs::File::open(path)?;
+        let mut reader = io::BufReader::new(file);
+        let repr: SurfaceRepr =
+            bincode::serde::decode_from_std_read(&mut reader, bincode::config::standard())?;
+        Ok(Self::try_from(repr)?)
+    }
+}
+
 impl<In> fmt::Debug for Surface<In> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
             points,
             faces,
-            face_map: _,
+            edges: _,
+            planes: _,
             bounding_rect: _,
-            face_x_min: _,
-            face_x_max: _,
-            face_y_min: _,
-            face_y_max: _,
-            coord_x_min: _,
-            coord_x_max: _,
-            coord_y_min: _,
-            coord_y_max: _,
+            face_grid: _,
+            point_grid: _,
+            edge_grid: _,
             system: _,
         } = &self;
 
@@ -1090,8 +1123,32 @@ pub mod error {
         /// A point is not part of at least one face.
         /// Data are the indices of the invalid points.
         PointIsNotFaceVertex(Vec<usize>),
-        /// Groups of duplicate points.
+        /// Groups of identical points, i.e. with the same (x, y, z).
         DuplicatePoints { points: Vec<Vec<usize>> },
+    }
+
+    /// Error converting serialized data into a [`Surface`](super::Surface).
+    #[derive(Debug, derive_more::From)]
+    pub enum Deserialize {
+        /// The data was written with an unsupported format version.
+        UnsupportedVersion(u32),
+        /// The stored points and faces do not form a valid surface.
+        Surface(Surface),
+    }
+
+    /// Error saving or loading a [`Surface`](super::Surface).
+    #[derive(Debug, derive_more::From)]
+    pub enum Io {
+        Io(std::io::Error),
+        Encode(bincode::error::EncodeError),
+        Decode(bincode::error::DecodeError),
+        Deserialize(Deserialize),
+    }
+
+    impl From<Surface> for Io {
+        fn from(value: Surface) -> Self {
+            Self::Deserialize(Deserialize::Surface(value))
+        }
     }
 }
 
@@ -1101,6 +1158,27 @@ mod test {
 
     use super::*;
     use crate::coordinate;
+
+    /// Points on an edge where the face's min coordinate equals the point's coordinate.
+    #[test]
+    fn face_by_coordinate_on_min_edge() {
+        struct S;
+        let points = vec![
+            coordinate!(0., 0., 0.),
+            coordinate!(1., 0., 0.),
+            coordinate!(0., 1., 0.),
+        ];
+        let faces = vec![(0, 1, 2)];
+        let surface = Surface::<S>::builder(points, faces)
+            .unwrap()
+            .build()
+            .unwrap();
+
+        // x = xmin of the face
+        assert_eq!(surface.face_by_coordinate(coordinate!(0., 0.5)), Some(0));
+        // y = ymin of the face
+        assert_eq!(surface.face_by_coordinate(coordinate!(0.5, 0.)), Some(0));
+    }
 
     #[test]
     fn face_by_coordinate() {
@@ -1178,44 +1256,44 @@ mod test {
         );
     }
 
+    /// Asserts the surfaces have the same faces and points, within `tol`.
+    fn assert_surface_approx<S, T>(a: &Surface<S>, b: &Surface<T>, offset: [f64; 3], tol: f64) {
+        assert_eq!(a.faces, b.faces, "faces differ");
+        assert_eq!(a.points.len(), b.points.len(), "number of points differ");
+        for (pa, pb) in a.points.iter_points().zip(b.points.iter_points()) {
+            let (pa, pb) = (pa.point, pb.point);
+            let diff = [pa.x + offset[0] - pb.x, pa.y + offset[1] - pb.y, pa.z + offset[2] - pb.z];
+            assert!(
+                diff.iter().all(|d| d.abs() <= tol),
+                "points differ: {pa:?} + {offset:?} != {pb:?}"
+            );
+        }
+    }
+
     #[test]
     fn surface_height_probe() {
         struct Ref;
         struct Probe;
 
+        let flat_probe = grid_surface::<Probe>([0., 0.], 1., &vec![vec![0.; 2]; 2]);
+
         // flat surface / flat probe
-        let ref_points = vec![
-            coordinate!(0., 0., 0.),
-            coordinate!(0., 1., 0.),
-            coordinate!(1., 0., 0.),
-            coordinate!(1., 1., 0.),
-        ];
-        let ref_faces = vec![(0, 1, 2), (1, 2, 3)];
-        let ref_surface = Surface::<Ref>::builder(ref_points, ref_faces)
-            .unwrap()
-            .build()
+        // The probe is centered on each point, so extends past the surface's edges.
+        let ref_surface = grid_surface::<Ref>([0., 0.], 1., &vec![vec![0.; 2]; 2]);
+        let profile = ref_surface
+            .height_probe(&flat_probe, &flat_probe.center())
             .unwrap();
+        assert_surface_approx(&profile, &ref_surface, [0.; 3], 0.);
 
-        let probe_points = vec![
-            coordinate!(0., 0., 0.),
-            coordinate!(0., 1., 0.),
-            coordinate!(1., 0., 0.),
-            coordinate!(1., 1., 0.),
-        ];
-        let probe_faces = vec![(0, 1, 2), (1, 2, 3)];
-        let probe_surface = Surface::<Probe>::builder(probe_points, probe_faces)
-            .unwrap()
-            .build()
+        // flat surface / flat probe larger than the surface
+        let large_probe = grid_surface::<Probe>([-7., 3.], 5., &vec![vec![0.; 2]; 2]);
+        let profile = ref_surface
+            .height_probe(&large_probe, &large_probe.center())
             .unwrap();
-
-        let profile = ref_surface.height_probe(&probe_surface);
-        assert!(profile.is_err());
-        let Err(InsufficientIntersection { coordinates }) = profile else {
-            unreachable!();
-        };
-        assert_eq!(coordinates, vec![Point3::build(0., 0., 0.)]);
+        assert_surface_approx(&profile, &ref_surface, [0.; 3], 0.);
 
         // peak surface / flat probe
+        // peak: z = max(0, 1 - |x - 1| - |y - 1|)
         let ref_points = vec![
             coordinate!(0., 0., 0.),
             coordinate!(0., 1., 0.),
@@ -1237,164 +1315,187 @@ mod test {
             (1, 2, 5),
             (1, 4, 5),
         ];
-        let ref_surface = Surface::<Ref>::builder(ref_points, ref_faces)
+        let ref_surface = Surface::<Ref>::builder(ref_points, ref_faces.clone())
             .unwrap()
             .build()
             .unwrap();
 
-        let probe_points = vec![
-            coordinate!(0., 0., 0.),
-            coordinate!(0., 1., 0.),
-            coordinate!(1., 0., 0.),
-            coordinate!(1., 1., 0.),
-        ];
-        let probe_faces = vec![(0, 1, 2), (1, 2, 3)];
-        let probe_surface = Surface::<Probe>::builder(probe_points, probe_faces)
-            .unwrap()
-            .build()
+        // The probe covers +/- 0.5 around each point.
+        // Next to the peak it makes contact half way up the peak's side,
+        // where its edge crosses the ridge (an edge-edge contact).
+        let profile = ref_surface
+            .height_probe(&flat_probe, &flat_probe.center())
             .unwrap();
-
-        let profile = ref_surface.height_probe(&probe_surface).unwrap();
-        let points = vec![
-            coordinate!(0., 0., 1.),
-            coordinate!(0., 1., 1.),
-            coordinate!(1., 0., 1.),
-            coordinate!(1., 1., 1.),
-        ];
-        let faces = vec![(0, 1, 2), (1, 2, 3)];
-        let surface = Surface::builder(points, faces).unwrap().build().unwrap();
-        assert_eq!(profile, surface);
-
-        // flat surface / peak probe
-        let ref_points = vec![
-            coordinate!(0., 0., 0.),
-            coordinate!(0., 1., 0.),
-            coordinate!(0., 2., 0.),
-            coordinate!(1., 0., 0.),
-            coordinate!(1., 1., 0.),
-            coordinate!(1., 2., 0.),
-            coordinate!(2., 0., 0.),
-            coordinate!(2., 1., 0.),
-            coordinate!(2., 2., 0.),
-        ];
-        let ref_faces = vec![
-            (0, 1, 3),
-            (1, 3, 4),
-            (3, 6, 7),
-            (3, 4, 7),
-            (5, 7, 8),
-            (4, 5, 7),
-            (1, 2, 5),
-            (1, 4, 5),
-        ];
-        let ref_surface = Surface::<Ref>::builder(ref_points, ref_faces)
-            .unwrap()
-            .build()
-            .unwrap();
-
-        let probe_points = vec![
-            coordinate!(0., 0., 0.),
-            coordinate!(0., 1., 0.),
-            coordinate!(1., 0., 0.),
-            coordinate!(1., 1., 0.),
-        ];
-        let probe_faces = vec![(0, 1, 2), (1, 2, 3)];
-        let probe_surface = Surface::<Probe>::builder(probe_points, probe_faces)
-            .unwrap()
-            .build()
-            .unwrap();
-
-        let profile = ref_surface.height_probe(&probe_surface).unwrap();
         let points = vec![
             coordinate!(0., 0., 0.),
-            coordinate!(0., 1., 0.),
-            coordinate!(1., 0., 0.),
-            coordinate!(1., 1., 0.),
-        ];
-        let faces = vec![(0, 1, 2), (1, 2, 3)];
-        let surface = Surface::builder(points, faces).unwrap().build().unwrap();
-        assert_eq!(profile, surface);
-
-        // peak surface / valley probe
-        let ref_points = vec![
-            coordinate!(0., 0., 0.),
-            coordinate!(0., 1., 0.),
+            coordinate!(0., 1., 0.5),
             coordinate!(0., 2., 0.),
-            coordinate!(1., 0., 0.),
+            coordinate!(1., 0., 0.5),
             coordinate!(1., 1., 1.),
-            coordinate!(1., 2., 0.),
+            coordinate!(1., 2., 0.5),
             coordinate!(2., 0., 0.),
-            coordinate!(2., 1., 0.),
+            coordinate!(2., 1., 0.5),
             coordinate!(2., 2., 0.),
-            coordinate!(0., 3., 0.),
-            coordinate!(1., 3., 0.),
-            coordinate!(2., 3., 0.),
-            coordinate!(3., 3., 0.),
-            coordinate!(3., 0., 0.),
-            coordinate!(3., 1., 0.),
-            coordinate!(3., 2., 0.),
         ];
-        let ref_faces = vec![
-            (0, 1, 3),
-            (1, 3, 4),
-            (3, 6, 7),
-            (3, 4, 7),
-            (5, 7, 8),
-            (4, 5, 7),
-            (1, 2, 5),
-            (1, 4, 5),
-            (6, 7, 13),
-            (7, 13, 14),
-            (7, 14, 15),
-            (5, 7, 15),
-            (5, 6, 9),
-            (5, 9, 10),
-            (5, 10, 11),
-            (5, 8, 11),
-            (8, 11, 15),
-            (11, 12, 15),
-        ];
-        let ref_surface = Surface::<Ref>::builder(ref_points, ref_faces)
+        let surface = Surface::<Ref>::builder(points, ref_faces.clone())
             .unwrap()
             .build()
             .unwrap();
+        assert_surface_approx(&profile, &surface, [0.; 3], 1e-12);
 
-        let probe_points = vec![
-            coordinate!(0., 0., 0.),
-            coordinate!(0., 1., 0.),
-            coordinate!(0., 2., 0.),
-            coordinate!(1., 0., 0.),
-            coordinate!(1., 1., 1.),
-            coordinate!(1., 2., 0.),
-            coordinate!(2., 0., 0.),
-            coordinate!(2., 1., 0.),
-            coordinate!(2., 2., 0.),
-        ];
-        let probe_faces = vec![
-            (0, 1, 3),
-            (1, 3, 4),
-            (3, 6, 7),
-            (3, 4, 7),
-            (5, 7, 8),
-            (4, 5, 7),
-            (1, 2, 5),
-            (1, 4, 5),
-        ];
-        let probe_surface = Surface::<Probe>::builder(probe_points, probe_faces)
-            .unwrap()
-            .build()
+        // flat surface / flat probe
+        let ref_surface = grid_surface::<Ref>([0., 0.], 1., &vec![vec![0.; 3]; 3]);
+        let profile = ref_surface
+            .height_probe(&flat_probe, &flat_probe.center())
             .unwrap();
+        assert_surface_approx(&profile, &ref_surface, [0.; 3], 0.);
+    }
 
-        let profile = ref_surface.height_probe(&probe_surface).unwrap();
+    /// Translating either surface only translates the result by the reference's translation.
+    #[test]
+    fn height_probe_translation_invariant() {
+        struct R;
+        struct P;
+
+        // deterministic pseudo-random numbers in [0, 1)
+        let mut seed = 0x9e3779b97f4a7c15_u64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let ref_heights = (0..7)
+            .map(|_| (0..7).map(|_| rand() * 2.).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let probe_heights = (0..4)
+            .map(|_| (0..4).map(|_| rand()).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let shift = |heights: &Vec<Vec<f64>>, dz: f64| {
+            heights
+                .iter()
+                .map(|col| col.iter().map(|z| z + dz).collect())
+                .collect::<Vec<_>>()
+        };
+
+        let reference = grid_surface::<R>([0., 0.], 1., &ref_heights);
+        let probe = grid_surface::<P>([0., 0.], 0.7, &probe_heights);
+        let profile = reference.height_probe(&probe, &probe.center()).unwrap();
+        assert_eq!(profile.points.len(), reference.points.len());
+
+        // translated probe
+        let probe_moved = grid_surface::<P>([13.7, -4.2], 0.7, &shift(&probe_heights, 3.3));
+        let profile_moved = reference
+            .height_probe(&probe_moved, &probe_moved.center())
+            .unwrap();
+        assert_surface_approx(&profile, &profile_moved, [0.; 3], 1e-9);
+
+        // translated reference
+        let reference_moved = grid_surface::<R>([5., -2.], 1., &shift(&ref_heights, 2.));
+        let profile_moved = reference_moved
+            .height_probe(&probe, &probe.center())
+            .unwrap();
+        assert_surface_approx(&profile, &profile_moved, [5., -2., 2.], 1e-9);
+    }
+
+    /// Points sharing a domain position are probed once, and walls are removed.
+    #[test]
+    fn height_probe_merges_walls() {
+        struct R;
+        struct P;
         let points = vec![
-            coordinate!(0., 0., 0.),
-            coordinate!(0., 1., 1.),
-            coordinate!(1., 0., 1.),
-            coordinate!(1., 1., 1.),
+            coordinate!(0., 0., 2.), // 0
+            coordinate!(1., 0., 2.), // 1
+            coordinate!(0., 1., 2.), // 2
+            coordinate!(1., 1., 2.), // 3
+            coordinate!(1., 0., 1.), // 4
+            coordinate!(2., 0., 1.), // 5
+            coordinate!(1., 1., 1.), // 6
+            coordinate!(2., 1., 1.), // 7
         ];
-        let faces = vec![(0, 1, 2), (1, 2, 3)];
-        let surface = Surface::builder(points, faces).unwrap().build().unwrap();
-        assert_eq!(profile, surface);
+        let faces = vec![
+            (0, 1, 2),
+            (1, 2, 3),
+            (4, 5, 6),
+            (5, 6, 7),
+            // wall
+            (1, 3, 4),
+            (3, 4, 6),
+        ];
+        let reference = Surface::<R>::builder(points, faces)
+            .unwrap()
+            .build()
+            .unwrap();
+        let probe = grid_surface::<P>([0., 0.], 0.2, &vec![vec![0.; 2]; 2]);
+
+        let profile = reference.height_probe(&probe, &probe.center()).unwrap();
+        assert_eq!(profile.points.len(), 6);
+        assert_eq!(profile.faces.len(), 4);
+        for pt in profile.points.iter_points() {
+            let expected = if pt.point.x <= 1. { 2. } else { 1. };
+            assert_eq!(pt.point.z, expected, "at {pt:?}");
+        }
+    }
+
+    #[test]
+    fn height_probe_on_grid_test() {
+        struct R;
+        struct P;
+        let probe = grid_surface::<P>([0., 0.], 0.1, &vec![vec![0.; 2]; 2]);
+
+        // rectangle: every grid point is probed
+        let reference = grid_surface::<R>([0., 0.], 1., &vec![vec![0.; 3]; 3]);
+        let profile = reference
+            .height_probe_on_grid(&probe, &probe.center(), 4, 3)
+            .unwrap();
+        assert_eq!(profile.points.len(), 12);
+        assert_eq!(profile.faces.len(), 2 * 3 * 2);
+        assert!(profile.points.iter_points().all(|pt| pt.point.z == 0.));
+
+        // triangle: only grid points on the surface are probed,
+        // and only those in a complete face are kept.
+        let reference = Surface::<R>::builder(
+            vec![
+                coordinate!(0., 0., 0.),
+                coordinate!(2., 0., 0.),
+                coordinate!(0., 2., 0.),
+            ],
+            vec![(0, 1, 2)],
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let profile = reference
+            .height_probe_on_grid(&probe, &probe.center(), 4, 4)
+            .unwrap();
+        assert_eq!(profile.points.len(), 8);
+        assert_eq!(profile.faces.len(), 6);
+        assert!(
+            profile
+                .points
+                .iter_points()
+                .all(|pt| pt.point.x + pt.point.y <= 2.)
+        );
+
+        // single grid point: no faces
+        let profile = reference.height_probe_on_grid(&probe, &probe.center(), 1, 1);
+        assert_matches!(
+            profile,
+            Err(ProbeError::InsufficientIntersection(InsufficientIntersection { coordinates }))
+                if coordinates.len() == 1
+        );
+    }
+
+    #[test]
+    fn height_probe_anchor_not_on_probe() {
+        struct R;
+        struct P;
+        let reference = grid_surface::<R>([0., 0.], 1., &vec![vec![0.; 3]; 3]);
+        let probe = grid_surface::<P>([0., 0.], 1., &vec![vec![0.; 2]; 2]);
+        assert_matches!(
+            reference.height_probe(&probe, &coordinate!(5., 5.)),
+            Err(ProbeError::AnchorNotOnProbe)
+        );
     }
 
     #[test]
@@ -1840,5 +1941,275 @@ mod test {
         assert_eq!(idx1, vec![0, 1, 2, 3]);
         assert_eq!(idx2, vec![3, 2, 1, 0]);
         assert_eq!(idx3, vec![0, 2, 1, 3])
+    }
+
+    #[test]
+    fn save_load_roundtrip() {
+        struct S;
+        let points = vec![
+            coordinate!(0., 0., 0.5),
+            coordinate!(0., 1., 1.0),
+            coordinate!(1., 0., -2.0),
+            coordinate!(1., 1., 3.25),
+        ];
+        let faces = vec![(0, 1, 2), (1, 2, 3)];
+        let surface = Surface::<S>::builder(points, faces)
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let path =
+            std::env::temp_dir().join(format!("afm_surface_roundtrip_{}.bin", std::process::id()));
+        surface.save(&path).unwrap();
+        let loaded = Surface::<S>::load(&path).unwrap();
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(surface, loaded);
+        assert_eq!(surface.bounding_rect, loaded.bounding_rect);
+        assert_eq!(surface.edges, loaded.edges);
+        assert_eq!(surface.planes, loaded.planes);
+    }
+
+    /// Height of a step's top is used at its edge.
+    #[test]
+    fn height_at_wall_is_top() {
+        struct S;
+        let points = vec![
+            coordinate!(0., 0., 2.), // 0
+            coordinate!(1., 0., 2.), // 1
+            coordinate!(0., 1., 2.), // 2
+            coordinate!(1., 1., 2.), // 3
+            coordinate!(1., 0., 1.), // 4
+            coordinate!(2., 0., 1.), // 5
+            coordinate!(1., 1., 1.), // 6
+            coordinate!(2., 1., 1.), // 7
+        ];
+        let faces = vec![
+            (0, 1, 2),
+            (1, 2, 3),
+            (4, 5, 6),
+            (5, 6, 7),
+            // wall
+            (1, 3, 4),
+            (3, 4, 6),
+        ];
+        let surface = Surface::<S>::builder(points, faces)
+            .unwrap()
+            .build()
+            .unwrap();
+
+        assert_eq!(surface.height(coordinate!(1., 0.)), Some(2.));
+        assert_eq!(surface.height(coordinate!(1., 0.5)), Some(2.));
+        assert_eq!(surface.height(coordinate!(1., 1.)), Some(2.));
+        assert_eq!(surface.height(coordinate!(1.5, 0.5)), Some(1.));
+    }
+
+    /// Surface on a regular grid with the given heights, indexed `[x][y]`.
+    fn grid_surface<S>(origin: [f64; 2], spacing: f64, heights: &[Vec<f64>]) -> Surface<S> {
+        let nx = heights.len();
+        let ny = heights[0].len();
+        let points = (0..nx)
+            .flat_map(|ix| (0..ny).map(move |iy| (ix, iy)))
+            .map(|(ix, iy)| {
+                Point3::build(
+                    origin[0] + ix as f64 * spacing,
+                    origin[1] + iy as f64 * spacing,
+                    heights[ix][iy],
+                )
+            })
+            .collect::<Vec<_>>();
+        let idx = |ix: usize, iy: usize| ix * ny + iy;
+        let mut faces = vec![];
+        for ix in 0..nx - 1 {
+            for iy in 0..ny - 1 {
+                // alternate diagonals
+                if (ix + iy) % 2 == 0 {
+                    faces.push((idx(ix, iy), idx(ix + 1, iy), idx(ix + 1, iy + 1)));
+                    faces.push((idx(ix, iy), idx(ix + 1, iy + 1), idx(ix, iy + 1)));
+                } else {
+                    faces.push((idx(ix, iy), idx(ix + 1, iy), idx(ix, iy + 1)));
+                    faces.push((idx(ix + 1, iy), idx(ix + 1, iy + 1), idx(ix, iy + 1)));
+                }
+            }
+        }
+        Surface::builder(points, faces).unwrap().build().unwrap()
+    }
+
+    /// Height from only checking probe vertices.
+    fn contact_height_probe_vertices<R, P>(
+        reference: &Surface<R>,
+        probe: &Surface<P>,
+        origin: [f64; 2],
+    ) -> f64 {
+        (0..probe.points.len())
+            .map(|pt| {
+                let [x, y] = probe.xy(pt);
+                reference.height_at([x + origin[0], y + origin[1]]).unwrap() - probe.z(pt)
+            })
+            .fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// A spike in the reference between probe vertices.
+    #[test]
+    fn contact_height_reference_vertex_under_probe_face() {
+        struct R;
+        struct P;
+        let mut heights = vec![vec![0.; 5]; 5];
+        heights[2][2] = 5.;
+        let reference = grid_surface::<R>([0., 0.], 1., &heights);
+        // flat square probe with vertices only at its corners
+        let probe = grid_surface::<P>([0., 0.], 2., &vec![vec![0.; 2]; 2]);
+
+        let origin = [1., 1.];
+        assert_eq!(contact_height_probe_vertices(&reference, &probe, origin), 0.);
+        assert_eq!(reference.contact_height(&probe, origin), Some(5.));
+    }
+
+    /// A ridge in the reference crossing a crease in the probe,
+    /// with no vertex of either at the crossing.
+    #[test]
+    fn contact_height_edge_crossing() {
+        struct R;
+        struct P;
+        // ridge along y = 1
+        let reference = Surface::<R>::builder(
+            vec![
+                coordinate!(0., 0., 0.),
+                coordinate!(4., 0., 0.),
+                coordinate!(0., 1., 1.),
+                coordinate!(4., 1., 1.),
+                coordinate!(0., 2., 0.),
+                coordinate!(4., 2., 0.),
+            ],
+            vec![(0, 1, 3), (0, 2, 3), (2, 3, 5), (2, 4, 5)],
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        // valley along x = 1
+        let probe = Surface::<P>::builder(
+            vec![
+                coordinate!(0., 0., 1.),
+                coordinate!(1., 0., 0.),
+                coordinate!(2., 0., 1.),
+                coordinate!(0., 2., 1.),
+                coordinate!(1., 2., 0.),
+                coordinate!(2., 2., 1.),
+            ],
+            vec![(0, 1, 4), (0, 3, 4), (1, 2, 5), (1, 4, 5)],
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+
+        let origin = [1., 0.];
+        assert_eq!(contact_height_probe_vertices(&reference, &probe, origin), 0.);
+        assert_eq!(reference.contact_height(&probe, origin), Some(1.));
+    }
+
+    /// Contact height matches a brute force search over a fine grid of probe positions,
+    /// for random surfaces whose grids do not align.
+    #[test]
+    fn contact_height_matches_brute_force() {
+        struct R;
+        struct P;
+
+        // deterministic pseudo-random numbers in [0, 1)
+        let mut seed = 0x2545f4914f6cdd1d_u64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+
+        let ref_heights = (0..7)
+            .map(|_| (0..7).map(|_| rand() * 2.).collect())
+            .collect::<Vec<_>>();
+        let reference = grid_surface::<R>([0., 0.], 1., &ref_heights);
+        let probe_heights = (0..4)
+            .map(|_| (0..4).map(|_| rand()).collect())
+            .collect::<Vec<_>>();
+        let probe_spacing = 0.7;
+        let probe_size = 3. * probe_spacing;
+        let probe = grid_surface::<P>([0., 0.], probe_spacing, &probe_heights);
+
+        let steps = 300;
+        let step = probe_size / steps as f64;
+        for _ in 0..20 {
+            let origin = [
+                rand() * (6. - probe_size),
+                rand() * (6. - probe_size),
+            ];
+            let exact = reference.contact_height(&probe, origin).unwrap();
+
+            let mut brute = f64::NEG_INFINITY;
+            for ix in 0..=steps {
+                for iy in 0..=steps {
+                    let u = [ix as f64 * step, iy as f64 * step];
+                    let z_ref = reference
+                        .height_at([u[0] + origin[0], u[1] + origin[1]])
+                        .unwrap();
+                    let z_probe = probe.height_at(u).unwrap();
+                    brute = brute.max(z_ref - z_probe);
+                }
+            }
+
+            // exact is the true maximum, so is never below a sample,
+            // and is close to the max of a fine sampling.
+            assert!(exact >= brute - 1e-9, "exact {exact} < brute {brute}");
+            assert!(exact - brute < 0.05, "exact {exact} >> brute {brute}");
+        }
+    }
+
+    #[test]
+    fn build_rejects_identical_points() {
+        struct S;
+        // (1, 1, 0) is duplicated and sorts last.
+        let points = vec![
+            coordinate!(0., 0., 0.),
+            coordinate!(0., 1., 0.),
+            coordinate!(1., 0., 0.),
+            coordinate!(1., 1., 0.),
+            coordinate!(1., 1., 0.),
+        ];
+        let faces = vec![(0, 1, 2), (1, 2, 3), (1, 2, 4)];
+        let result = Surface::<S>::builder(points, faces).unwrap().build();
+        assert_matches!(
+            result,
+            Err(error::Surface::DuplicatePoints { points }) if points == vec![vec![3, 4]]
+        );
+    }
+
+    #[test]
+    fn build_allows_shared_domain_points() {
+        struct S;
+        // (1, 1) has two heights.
+        let points = vec![
+            coordinate!(0., 0., 0.),
+            coordinate!(0., 1., 0.),
+            coordinate!(1., 0., 0.),
+            coordinate!(1., 1., 0.),
+            coordinate!(1., 1., 1.),
+        ];
+        let faces = vec![(0, 1, 2), (1, 2, 3), (1, 3, 4)];
+        let surface = Surface::<S>::builder(points, faces).unwrap().build();
+        assert!(surface.is_ok());
+    }
+
+    #[test]
+    fn deserialize_rejects_invalid_faces() {
+        struct S;
+        let repr = SurfaceRepr {
+            version: SURFACE_FORMAT_VERSION,
+            points: vec![[0., 0., 0.], [0., 1., 0.], [1., 0., 0.]],
+            faces: vec![[0, 1, 5]],
+        };
+        assert_matches!(
+            Surface::<S>::try_from(repr),
+            Err(error::Deserialize::Surface(
+                error::Surface::InvalidFaceIndex(_)
+            ))
+        );
     }
 }
