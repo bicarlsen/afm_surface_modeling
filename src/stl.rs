@@ -542,7 +542,7 @@ mod test {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests")
             .join("data")
-            .join("probe-hemisphere.stl");
+            .join("probe-hemisphere-inverted-sm.stl");
         let mut file = fs::File::open(path).unwrap();
         let surface = load_stl::<_, F0>(&mut file).unwrap().build().unwrap();
 

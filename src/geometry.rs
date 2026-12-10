@@ -85,24 +85,6 @@ impl<In> PointMap<In> {
         self.domain.len()
     }
 
-    /// Get the z coordinate of the domain point.
-    pub fn get(&self, coord: &Point2<In>) -> Option<&Point1<In>> {
-        let start_idx = match self
-            .domain
-            .binary_search_by(|other| Self::point_sort(coord, other))
-        {
-            Ok(idx) => idx,
-            Err(idx) => idx,
-        };
-
-        let idx = self
-            .domain
-            .iter()
-            .take(start_idx)
-            .position(|p| p == coord)?;
-        self.range.get(idx)
-    }
-
     pub fn iter_domain(&self) -> std::slice::Iter<'_, Point2<In>> {
         self.domain.iter()
     }
@@ -298,7 +280,8 @@ impl<In> Builder<In> {
             [pt.x, pt.y]
         };
 
-        let [min, max] = spatial::bbox(self.points.iter_domain().map(|pt| [pt.point.x, pt.point.y]));
+        let [min, max] =
+            spatial::bbox(self.points.iter_domain().map(|pt| [pt.point.x, pt.point.y]));
         let bounding_rect = geo::Rect::new(
             geo::coord! {x: min[0], y: min[1]},
             geo::coord! {x: max[0], y: max[1]},
@@ -699,9 +682,10 @@ impl<In> fmt::Debug for ProbeError<In> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AnchorNotOnProbe => write!(f, "AnchorNotOnProbe"),
-            Self::InsufficientIntersection(err) => {
-                f.debug_tuple("InsufficientIntersection").field(err).finish()
-            }
+            Self::InsufficientIntersection(err) => f
+                .debug_tuple("InsufficientIntersection")
+                .field(err)
+                .finish(),
         }
     }
 }
@@ -1272,7 +1256,11 @@ mod test {
         assert_eq!(a.points.len(), b.points.len(), "number of points differ");
         for (pa, pb) in a.points.iter_points().zip(b.points.iter_points()) {
             let (pa, pb) = (pa.point, pb.point);
-            let diff = [pa.x + offset[0] - pb.x, pa.y + offset[1] - pb.y, pa.z + offset[2] - pb.z];
+            let diff = [
+                pa.x + offset[0] - pb.x,
+                pa.y + offset[1] - pb.y,
+                pa.z + offset[2] - pb.z,
+            ];
             assert!(
                 diff.iter().all(|d| d.abs() <= tol),
                 "points differ: {pa:?} + {offset:?} != {pb:?}"
@@ -2071,7 +2059,10 @@ mod test {
         let probe = grid_surface::<P>([0., 0.], 2., &vec![vec![0.; 2]; 2]);
 
         let origin = [1., 1.];
-        assert_eq!(contact_height_probe_vertices(&reference, &probe, origin), 0.);
+        assert_eq!(
+            contact_height_probe_vertices(&reference, &probe, origin),
+            0.
+        );
         assert_eq!(reference.contact_height(&probe, origin), Some(5.));
     }
 
@@ -2113,7 +2104,10 @@ mod test {
         .unwrap();
 
         let origin = [1., 0.];
-        assert_eq!(contact_height_probe_vertices(&reference, &probe, origin), 0.);
+        assert_eq!(
+            contact_height_probe_vertices(&reference, &probe, origin),
+            0.
+        );
         assert_eq!(reference.contact_height(&probe, origin), Some(1.));
     }
 
@@ -2147,10 +2141,7 @@ mod test {
         let steps = 300;
         let step = probe_size / steps as f64;
         for _ in 0..20 {
-            let origin = [
-                rand() * (6. - probe_size),
-                rand() * (6. - probe_size),
-            ];
+            let origin = [rand() * (6. - probe_size), rand() * (6. - probe_size)];
             let exact = reference.contact_height(&probe, origin).unwrap();
 
             let mut brute = f64::NEG_INFINITY;

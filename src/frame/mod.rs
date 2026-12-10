@@ -16,6 +16,7 @@ impl<From, To> Clone for Transform<From, To> {
 }
 impl<From, To> Copy for Transform<From, To> {}
 
+#[cfg(test)]
 impl<From, To> Transform<From, To> {
     /// # Safety
     ///
@@ -111,7 +112,7 @@ mod test {
         assert_relative_eq!(
             f0_to_f1 * f1_pt,
             coordinate!(0., 1., 0.),
-            epsilon = 2. * std::f64::EPSILON
+            epsilon = 2. * f64::EPSILON
         );
     }
 }
